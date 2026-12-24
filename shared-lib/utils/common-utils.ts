@@ -1,3 +1,4 @@
+import { createHash } from 'crypto';
 import { hasher } from 'node-object-hash';
 
 export const factorial = function (n: number): number {
@@ -53,24 +54,78 @@ export const secondsToString = function (seconds: number): string {
   return 'less than a second';
 };
 
+// I've tried other hashes here (like javascript xxHash) but md5 is faster in the browser and much faster on the server.
+const objectHasher = hasher({
+  alg: 'md5',
+  sort: {
+    array: false,
+    typedArray: false,
+    object: true,
+    set: false,
+    map: false,
+    bigint: false, // Not sure about this one, how do you sort an int?
+  },
+  coerce: false,
+  enc: 'base64',
+});
+
 // Calculate the hash of the data and return the result as a base64 string
 export const getHash = function (data: unknown): string {
-  // I've tried other hashes here (like javascript xxHash) but md5 is faster in the browser and much faster on the server.
-  var objectHasher = hasher({
-    alg: 'md5',
-    sort: {
-      array: false,
-      typedArray: false,
-      object: true,
-      set: false,
-      map: false,
-      bigint: false, // Not sure about this one, how do you sort an int?
-    },
-    coerce: false,
-    enc: 'base64',
-  });
-
   return objectHasher.hash(data).slice(0, -2); // Remove trailing '=='
+};
+
+// Deep enough to split our documents by game (teams -> team -> games -> game)
+const HASH_SPLIT_DEPTH = 4;
+
+// Yields the string that getHash hashes, in pieces
+function* getHashPieces(data: unknown, depth = 0): Generator<string> {
+  if (depth < HASH_SPLIT_DEPTH && Array.isArray(data)) {
+    yield '[';
+    for (let i = 0; i < data.length; i++) {
+      if (i > 0) yield ',';
+      yield* getHashPieces(data[i], depth + 1);
+    }
+    yield ']';
+  } else if (depth < HASH_SPLIT_DEPTH && data?.constructor === Object) {
+    const object = data as Record<string, unknown>;
+    let separator = '{';
+    for (const key of Object.keys(object).sort()) {
+      yield separator + key + ':';
+      yield* getHashPieces(object[key], depth + 1);
+      separator = ',';
+    }
+    yield separator === '{' ? '{}' : '}';
+  } else {
+    yield objectHasher.sort(data);
+  }
+}
+
+/**
+ * Returns the same thing as getHash, but calls (and waits for) `pause` every few milliseconds so that hashing a large
+ * document doesn't freeze the page. The data must not change until this is done.
+ */
+export const getHashWithPauses = async function (
+  data: unknown,
+  pause: () => Promise<void>,
+  maxMsBetweenPauses = 8
+): Promise<string> {
+  const hash = createHash('md5');
+  const encoder = new TextEncoder(); // Much faster than the browser polyfill's own string encoding
+  let lastPause = Date.now();
+  let pending = '';
+  for (const piece of getHashPieces(data)) {
+    pending += piece;
+    if (pending.length > 8192) {
+      hash.update(encoder.encode(pending));
+      pending = '';
+      if (Date.now() - lastPause >= maxMsBetweenPauses) {
+        await pause();
+        lastPause = Date.now();
+      }
+    }
+  }
+  hash.update(encoder.encode(pending));
+  return hash.digest('base64').slice(0, -2); // Remove trailing '=='
 };
 
 // Get the string representation of an object for hashing, sorts properties of objects so representation is stable

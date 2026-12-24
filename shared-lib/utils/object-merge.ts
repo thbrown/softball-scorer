@@ -5,6 +5,96 @@ import jsonPointer from 'jsonpointer';
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type JsonValue = any;
 
+const UNCHANGED = Symbol('unchanged');
+
+const _isPlainObject = (value: JsonValue): boolean =>
+  value !== null &&
+  typeof value === 'object' &&
+  Object.getPrototypeOf(value) === Object.prototype;
+
+// Returns a map from id to element, or undefined if the elements can't be identified that way
+const _indexById = (array: JsonValue[]): Map<unknown, JsonValue> | undefined => {
+  const byId = new Map<unknown, JsonValue>();
+  for (const element of array) {
+    const id = _isPlainObject(element) ? element.id : undefined;
+    if ((typeof id !== 'string' && typeof id !== 'number') || byId.has(id)) {
+      return undefined;
+    }
+    byId.set(id, element);
+  }
+  return byId;
+};
+
+/**
+ * Returns smaller versions of both documents that have the same diff as the originals, or UNCHANGED if there's no difference.
+ * Array elements that are the same in both are reduced to just their id, and equal properties are replaced by a placeholder.
+ * Anything it's not sure about is returned as it was. The inputs are not modified.
+ */
+const _omitUnchanged = (
+  mine: JsonValue,
+  theirs: JsonValue
+): [JsonValue, JsonValue] | typeof UNCHANGED => {
+  if (mine === theirs) {
+    return UNCHANGED;
+  }
+
+  if (Array.isArray(mine) && Array.isArray(theirs)) {
+    const sameLength = mine.length === theirs.length;
+    if (mine.length === 0 || theirs.length === 0) {
+      return sameLength ? UNCHANGED : [mine, theirs];
+    }
+    const mineById = _indexById(mine);
+    const theirsById = mineById && _indexById(theirs);
+    if (!mineById || !theirsById) {
+      const same =
+        sameLength &&
+        mine.every((v, i) => _omitUnchanged(v, theirs[i]) === UNCHANGED);
+      return same ? UNCHANGED : [mine, theirs];
+    }
+
+    let same = sameLength;
+    const smallTheirsById = new Map(theirsById);
+    const smallMine = mine.map((element, i) => {
+      if (!theirsById.has(element.id)) {
+        same = false;
+        return element;
+      }
+      const result = _omitUnchanged(element, theirsById.get(element.id));
+      same = same && result === UNCHANGED && theirs[i].id === element.id;
+      const [smallElement, smallTheirs] =
+        result === UNCHANGED
+          ? [{ id: element.id }, { id: element.id }]
+          : result;
+      smallTheirsById.set(element.id, smallTheirs);
+      return smallElement;
+    });
+    return same ? UNCHANGED : [smallMine, Array.from(smallTheirsById.values())];
+  }
+
+  if (_isPlainObject(mine) && _isPlainObject(theirs)) {
+    const keys = Object.keys(mine);
+    let same = keys.length === Object.keys(theirs).length;
+    const smallMine = { ...mine };
+    const smallTheirs = { ...theirs };
+    for (const key of keys) {
+      if (!Object.prototype.hasOwnProperty.call(theirs, key)) {
+        same = false;
+        continue;
+      }
+      const result = _omitUnchanged(mine[key], theirs[key]);
+      if (result !== UNCHANGED) {
+        same = false;
+        [smallMine[key], smallTheirs[key]] = result;
+      } else if (typeof mine[key] === 'object') {
+        smallMine[key] = smallTheirs[key] = null;
+      }
+    }
+    return same ? UNCHANGED : [smallMine, smallTheirs];
+  }
+
+  return [mine, theirs];
+};
+
 /**
  * JSON patch spec RFC6902 doesn't quite work for us for three reasons.
  * - First, we want to be able to identify JSON objects within arrays by their 'id' property rather than their index
@@ -107,6 +197,13 @@ type JsonValue = any;
  * TODO: Think about making this an interface. I don't know what other implementation we would used here but it's a nice abstraction.
  */
 const diff = function (mine: JsonValue, theirs: JsonValue): Operation[] {
+  // Usually almost everything is the same, and the steps below are slow
+  const different = _omitUnchanged(mine, theirs);
+  if (different === UNCHANGED) {
+    return [];
+  }
+  [mine, theirs] = different;
+
   // Do the RFC6902 conversion an diffing
   mine = _toRFC6902(mine);
   theirs = _toRFC6902(theirs);

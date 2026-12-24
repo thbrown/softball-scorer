@@ -57,6 +57,16 @@ const INITIAL_STATE: TopLevelClient = {
 };
 
 const SYNC_DELAY_MS = 10000;
+
+/**
+ * Give the page a chance to respond between expensive steps. Skipped when the page is hidden: nobody is waiting on it,
+ * timers are throttled, and the browser may be about to kill the page.
+ */
+const letPageRespond = async () => {
+  if (!document.hidden) {
+    await SharedLib.commonUtils.sleep(0);
+  }
+};
 const SYNC_STATUS_ENUM = Object.freeze({
   COMPLETE: 1,
   ERROR: 2,
@@ -155,6 +165,9 @@ export class GlobalState {
   INDEX: StateIndex;
   prohibitSync: boolean;
   storage: StateStorage;
+  initialLoad: Promise<void>; // Syncs wait for this
+  isLoaded: boolean;
+  editCount: number;
 
   constructor(
     stateContainer?: StateContainer,
@@ -203,6 +216,9 @@ export class GlobalState {
 
     this.prohibitSync = prohibitSync;
     this.storage = storage;
+    this.initialLoad = Promise.resolve();
+    this.isLoaded = false;
+    this.editCount = 0;
   }
 
   getNewGame(
@@ -261,6 +277,9 @@ export class GlobalState {
       return;
     }
 
+    // Syncing before the saved state is loaded would sync an empty state
+    await this.initialLoad;
+
     while (
       this.getSyncState() === SYNC_STATUS_ENUM.IN_PROGRESS ||
       this.getSyncState() === SYNC_STATUS_ENUM.IN_PROGRESS_AND_PENDING
@@ -279,20 +298,26 @@ export class GlobalState {
     this._setSyncState(SYNC_STATUS_ENUM.IN_PROGRESS, false);
     try {
       // Save a deep copy of the local state
-      let localStateCopyPreRequest = JSON.parse(
+      const localStateCopyPreRequest = JSON.parse(
         JSON.stringify(this.getLocalState())
       );
       const localState = this.getLocalState();
+      const ancestorState = this.getAncestorState();
 
-      // Save the ancestor state so we can restore it if something goes wrong
-      //let ancestorStateCopy = JSON.parse(
-      //  JSON.stringify(this.getAncestorState())
-      //);
-
-      // Get the patch ready to send to the server
+      // Get the patch ready to send to the server. This works from the copy because the user can keep editing in between steps.
+      await letPageRespond();
+      const checksum = await SharedLib.commonUtils.getHashWithPauses(
+        localStateCopyPreRequest,
+        letPageRespond
+      );
+      await letPageRespond();
+      const patch = SharedLib.objectMerge.diff(
+        ancestorState,
+        localStateCopyPreRequest
+      );
       const body = {
-        checksum: SharedLib.commonUtils.getHash(localState),
-        patch: SharedLib.objectMerge.diff(this.getAncestorState(), localState),
+        checksum,
+        patch,
         type: fullSync ? 'full' : 'any',
       };
 
@@ -308,13 +333,28 @@ export class GlobalState {
       if (response.status === 200) {
         const serverState = response.body as { base?: TopLevelClient; patch?: unknown[]; checksum: string };
 
-        // First gather any changes that were made locally while the request was still working
-        const localChangesDuringRequest = SharedLib.objectMerge.diff(
-          localStateCopyPreRequest,
-          localState
-        );
+        // The local state was swapped out while we were syncing (e.g. re-loaded from storage when the window regained focus).
+        // This response is for the old one. Applying it would overwrite any edits that only the new one has, so start over.
+        if (this.getLocalState() !== localState) {
+          return await this._retrySync(response.status, fullSync);
+        }
 
-        console.log('[SYNC] Local changes', localChangesDuringRequest);
+        // Usually the server has nothing new for us. Then what we sent is the new ancestor, and the local state is already
+        // correct, including any edits made during the request. This skips several passes over the whole state.
+        const serverHasNoUpdates =
+          !serverState.base &&
+          !serverState.patch &&
+          serverState.checksum === checksum;
+        if (serverHasNoUpdates) {
+          console.log('[SYNC] Sync was successful! No updates from server');
+          this.setAncestorState(localStateCopyPreRequest);
+          reRender();
+          this.storage.saveDbState(
+            this.getLocalState(),
+            this.getAncestorState()
+          );
+          return this._finishSync(response.status);
+        }
 
         // Update the ancestor if updates were received from the server
         let tempAncestor: TopLevelClient | undefined = undefined;
@@ -325,13 +365,11 @@ export class GlobalState {
           // Patch was sent, apply the patch to a copy of the local state
           console.log(`[SYNC] Applying patch (${serverState.patch.length})`);
 
-          localStateCopyPreRequest = SharedLib.objectMerge.patch(
+          // The local state with the server updates is the new ancestor
+          tempAncestor = SharedLib.objectMerge.patch(
             localStateCopyPreRequest,
             serverState.patch as any
           );
-
-          // The local state with the server updates is the new ancestor
-          tempAncestor = localStateCopyPreRequest;
         } else {
           console.log('[SYNC] No updates received from server');
           tempAncestor = localStateCopyPreRequest;
@@ -341,7 +379,10 @@ export class GlobalState {
         // TODO: Maybe we want partial sync to fail when updating objects that don't exist. Then for full sync we can merge the whole client state in.
 
         // Verify that the ancestor state (after updates) has the same hash as the server state
-        const ancestorHash = SharedLib.commonUtils.getHash(tempAncestor);
+        const ancestorHash = await SharedLib.commonUtils.getHashWithPauses(
+          tempAncestor,
+          letPageRespond
+        );
 
         console.log(
           '[SYNC] CLIENT: ',
@@ -397,6 +438,19 @@ export class GlobalState {
           );
         }
 
+        // Hashing gave the user another chance to do something. There must be no more pauses from here on.
+        if (this.getLocalState() !== localState) {
+          return await this._retrySync(response.status, fullSync);
+        }
+
+        // Gather any changes that were made locally since we made the copy
+        const localChangesDuringRequest = SharedLib.objectMerge.diff(
+          localStateCopyPreRequest,
+          localState
+        );
+
+        console.log('[SYNC] Local changes', localChangesDuringRequest);
+
         // Copy
         let newLocalState = JSON.parse(JSON.stringify(tempAncestor));
 
@@ -416,12 +470,6 @@ export class GlobalState {
           this.setAncestorState(tempAncestor);
         }
 
-        console.log(
-          '[SYNC] local',
-          this.getLocalStateChecksum(),
-          'ancestor',
-          this.getAncestorStateChecksum()
-        );
         reRender();
 
         // Write the most updated data to local storage
@@ -430,19 +478,7 @@ export class GlobalState {
         throw new Error(String(response.status));
       }
 
-      if (this.getSyncState() === SYNC_STATUS_ENUM.IN_PROGRESS) {
-        this._setSyncState(SYNC_STATUS_ENUM.COMPLETE, false);
-      } else if (
-        this.getSyncState() === SYNC_STATUS_ENUM.IN_PROGRESS_AND_PENDING
-      ) {
-        this._setSyncState(SYNC_STATUS_ENUM.PENDING, false);
-      } else {
-        // Don't think this should be possible
-        console.log('[SYNC] Invalid state transition');
-        this._setSyncState(SYNC_STATUS_ENUM.UNKNOWN, false);
-      }
-
-      return response.status;
+      return this._finishSync(response.status);
     } catch (err) {
       // We might be able to re-try some problems, like if the network is temporarily out
       this._setSyncState(SYNC_STATUS_ENUM.PENDING, false); // Assume re-try
@@ -503,6 +539,30 @@ export class GlobalState {
       }
       return +errorMessage;
     }
+  }
+
+  async _retrySync(
+    status: number,
+    fullSync?: boolean
+  ): Promise<number | undefined> {
+    console.log('[SYNC] Local state was replaced during sync, retrying');
+    this._finishSync(status);
+    return await this.sync(fullSync);
+  }
+
+  _finishSync(status: number): number {
+    if (this.getSyncState() === SYNC_STATUS_ENUM.IN_PROGRESS) {
+      this._setSyncState(SYNC_STATUS_ENUM.COMPLETE, false);
+    } else if (
+      this.getSyncState() === SYNC_STATUS_ENUM.IN_PROGRESS_AND_PENDING
+    ) {
+      this._setSyncState(SYNC_STATUS_ENUM.PENDING, false);
+    } else {
+      // Don't think this should be possible
+      console.log('[SYNC] Invalid state transition');
+      this._setSyncState(SYNC_STATUS_ENUM.UNKNOWN, false);
+    }
+    return status;
   }
 
   resetSyncState(): void {
@@ -1963,11 +2023,29 @@ export class GlobalState {
     );
   }
 
+  /**
+   * Opens the storage and loads whatever was saved there. Call this once, when the app starts.
+   */
+  async initialize(): Promise<void> {
+    const load = (async () => {
+      await this.storage.initialize();
+      await this.loadLocalState();
+    })();
+    // If loading fails we still want to be able to get the state from the server
+    this.initialLoad = load.catch(() => {});
+    await load;
+    this.isLoaded = true;
+  }
+
   async loadLocalState(loadState = true, loadApplicationState = true): Promise<void> {
     try {
       if (loadState) {
+        const editCountBeforeLoad = this.editCount;
         const savedState = await this.storage.getDbState();
-        if (savedState?.local && savedState?.ancestor) {
+        if (this.isLoaded && this.editCount !== editCountBeforeLoad) {
+          // e.g. the click that focused the window was also an edit. What we just read doesn't have that edit.
+          console.log('Edited while re-loading, keeping the current state');
+        } else if (savedState?.local && savedState?.ancestor) {
           this.LOCAL_DB_STATE_CONT.set(savedState.local);
           this.ANCESTOR_DB_STATE_CONT.set(savedState.ancestor);
         }
@@ -2097,6 +2175,7 @@ export class GlobalState {
   }
 
   _onEdit(): void {
+    this.editCount++;
     reRender();
     this.storage.saveDbState(this.getLocalState(), this.getAncestorState());
     this.scheduleSync();

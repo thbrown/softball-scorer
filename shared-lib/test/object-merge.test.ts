@@ -544,3 +544,43 @@ test('Forbidden keys are detected in patch value', () => {
   expect(filteredGoodPatch.length).toEqual(goodPatch.length);
   expect(filteredBadPatch.length).not.toEqual(badPatch.length);
 });
+
+test('DIFF: Only looks at what changed, wherever that is', () => {
+  const pa = (id: string, result = '1B') => ({ id, result, runners: {} });
+  const game = (id: string) => ({
+    id,
+    lineup: ['p1', 'p2', 'p3'],
+    scoreUs: { 1: 2 },
+    plateAppearances: [pa(id + 'a'), pa(id + 'b'), pa(id + 'c')],
+  });
+  const make = (): any => ({
+    teams: ['t1', 't2'].map((id) => ({
+      id,
+      games: [game(id + 'g1'), game(id + 'g2')],
+    })),
+    players: [],
+    metadata: { version: 6 },
+  });
+  const edits: ((d: any) => void)[] = [
+    () => {},
+    (d) => (d.teams[1].games[0].plateAppearances[1].result = 'Out'),
+    (d) => d.teams[1].games[0].plateAppearances.reverse(),
+    (d) => d.teams[1].games[1].plateAppearances.splice(0, 1),
+    (d) => d.teams[0].games[1].plateAppearances.splice(0, 3),
+    (d) => d.teams[0].games[1].lineup.reverse(),
+    (d) => d.teams.unshift({ id: 't0', games: [] }),
+    (d) => d.players.push({ id: 'p1', name: 'New' }),
+    (d) => delete d.teams[0].games[0].scoreUs[1],
+    (d) => (d.teams[0].games[0].scoreUs = null),
+  ];
+  for (const edit of edits) {
+    const before = make();
+    const after = make();
+    edit(after);
+    const unmodified = JSON.stringify([before, after]);
+    const patch = objectMerge.diff(before, after);
+    expect(JSON.stringify([before, after])).toEqual(unmodified);
+    expect(objectMerge.patch(before, patch)).toEqual(after);
+    expect(patch.length).toBeLessThan(8);
+  }
+});
