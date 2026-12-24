@@ -4,6 +4,9 @@ import HandledError from './handled-error';
 import logger from './logger';
 import BlobLocation from './database-calls-abstract-blob-types';
 import PatchManager from './patch-manager';
+import { isWriteConflict } from './gcp-bucket-ops';
+
+const MAX_UPDATE_ATTEMPTS = 8;
 
 /**
  * Abstract class that allows code sharing between database implementations that store things as a blob of data.
@@ -199,6 +202,35 @@ export default class DatabaseCallsAbstractBlob {
     );
   }
 
+  /**
+   * Run a read-modify-write of the account's state. If someone else writes the state in between, run it again on top
+   * of what they wrote. The update must do its own read, and anything else it does must be safe to repeat.
+   */
+  async _retryOnConflict<T>(
+    accountId: string,
+    update: () => Promise<T>
+  ): Promise<T> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await update();
+      } catch (e) {
+        if (!isWriteConflict(e)) {
+          throw e;
+        }
+        if (attempt >= MAX_UPDATE_ATTEMPTS) {
+          throw new HandledError(
+            accountId,
+            503,
+            'This account is being updated by too many requests at once. Please try again.',
+            `Gave up after ${attempt} write conflicts`
+          );
+        }
+        // Random backoff so competing writers don't stay in lockstep
+        await SharedLib.commonUtils.sleep(Math.random() * 100 * attempt);
+      }
+    }
+  }
+
   async setState(accountId, value) {
     await this.writeBlob(
       accountId,
@@ -213,24 +245,26 @@ export default class DatabaseCallsAbstractBlob {
     const patchManager = new PatchManager();
     patch = patchManager.securePatch(patch, accountId);
 
-    const currentStateBlob: any = await this._getFullStateBlob(accountId);
-    const newState = SharedLib.objectMerge.patch(
-      currentStateBlob.content,
-      patch,
-      true,
-      false,
-      accountId,
-      logger
-    );
+    await this._retryOnConflict(accountId, async () => {
+      const currentStateBlob: any = await this._getFullStateBlob(accountId);
+      const newState = SharedLib.objectMerge.patch(
+        currentStateBlob.content,
+        structuredClone(patch), // Applying a patch can modify it
+        true,
+        false,
+        accountId,
+        logger
+      );
 
-    await this.writeBlob(
-      accountId,
-      BlobLocation.DATA,
-      accountId,
-      newState,
-      TLSchemas.FULL,
-      currentStateBlob.generation
-    );
+      await this.writeBlob(
+        accountId,
+        BlobLocation.DATA,
+        accountId,
+        newState,
+        TLSchemas.FULL,
+        currentStateBlob.generation
+      );
+    });
   }
 
   async getAccountFromTokenHash(passwordTokenHash) {
@@ -265,34 +299,42 @@ export default class DatabaseCallsAbstractBlob {
   }
 
   async confirmEmail(accountId) {
-    const stateBlob: any = await this._getFullStateBlob(accountId);
-    stateBlob.content.account.emailConfirmed = true;
-    await this.writeBlob(
-      accountId,
-      BlobLocation.DATA,
-      accountId,
-      stateBlob.content,
-      TLSchemas.FULL,
-      stateBlob.generation
-    );
+    await this._retryOnConflict(accountId, async () => {
+      const stateBlob: any = await this._getFullStateBlob(accountId);
+      stateBlob.content.account.emailConfirmed = true;
+      await this.writeBlob(
+        accountId,
+        BlobLocation.DATA,
+        accountId,
+        stateBlob.content,
+        TLSchemas.FULL,
+        stateBlob.generation
+      );
+    });
   }
 
   async setPasswordHashAndExpireToken(
     accountId: string,
     newPasswordHash: string
   ) {
-    const stateBlob = await this._getFullStateBlob(accountId);
-    const account = stateBlob.content.account;
-    const consumedTokenHash = account.passwordTokenHash;
-    account.passwordHash = newPasswordHash;
-    account.passwordTokenExpiration = Date.now();
-    await this.writeBlob(
+    const consumedTokenHash = await this._retryOnConflict(
       accountId,
-      BlobLocation.DATA,
-      accountId,
-      stateBlob.content,
-      TLSchemas.FULL,
-      stateBlob.generation
+      async () => {
+        const stateBlob = await this._getFullStateBlob(accountId);
+        const account = stateBlob.content.account;
+        const consumedTokenHash = account.passwordTokenHash;
+        account.passwordHash = newPasswordHash;
+        account.passwordTokenExpiration = Date.now();
+        await this.writeBlob(
+          accountId,
+          BlobLocation.DATA,
+          accountId,
+          stateBlob.content,
+          TLSchemas.FULL,
+          stateBlob.generation
+        );
+        return consumedTokenHash;
+      }
     );
     // Invalidate the consumed token lookup so it can't be replayed. Done last so an
     // upstream failure leaves a valid token for retry (expiration on the account blob
@@ -311,22 +353,25 @@ export default class DatabaseCallsAbstractBlob {
   }
 
   async setPasswordTokenHash(accountId: string, tokenHash: string) {
-    const stateBlob = await this._getFullStateBlob(accountId);
-    const account = stateBlob.content.account;
-    const oldToken = account.passwordTokenHash;
-    account.passwordTokenHash = tokenHash;
-    account.passwordTokenExpiration = Date.now() + 3600000;
     await this.writeBlob(accountId, BlobLocation.TOKEN_LOOKUP, tokenHash, {
       accountId,
     });
-    await this.writeBlob(
-      accountId,
-      BlobLocation.DATA,
-      accountId,
-      stateBlob.content,
-      TLSchemas.FULL,
-      stateBlob.generation
-    );
+    const oldToken = await this._retryOnConflict(accountId, async () => {
+      const stateBlob = await this._getFullStateBlob(accountId);
+      const account = stateBlob.content.account;
+      const oldToken = account.passwordTokenHash;
+      account.passwordTokenHash = tokenHash;
+      account.passwordTokenExpiration = Date.now() + 3600000;
+      await this.writeBlob(
+        accountId,
+        BlobLocation.DATA,
+        accountId,
+        stateBlob.content,
+        TLSchemas.FULL,
+        stateBlob.generation
+      );
+      return oldToken;
+    });
     await this.deleteBlob(accountId, BlobLocation.TOKEN_LOOKUP, oldToken);
   }
 
@@ -375,46 +420,48 @@ export default class DatabaseCallsAbstractBlob {
       `pause? ${pause}`
     );
     const message = optionalMessage ? optionalMessage : null;
-    const stateBlob = await this._getFullStateBlob(accountId);
-    const state = stateBlob.content;
-    for (let i = 0; i < state.optimizations.length; i++) {
-      if (state.optimizations[i].id === optimizationId) {
-        // First confirm that the optimization is one of the allowed statuses
-        const curStatus = state.optimizations[i].status;
-        if (
-          allowedPreviousStatus !== undefined &&
-          !allowedPreviousStatus.has(curStatus)
-        ) {
-          logger.warn(
-            accountId,
-            `Invalid optimization status transition from ${curStatus} to ${newStatus} (pause - ${pause}). Allowed initial statuses are ${new Array(
-              ...allowedPreviousStatus
-            ).join(' ')}`
-          );
-          return false;
-        }
+    return await this._retryOnConflict(accountId, async () => {
+      const stateBlob = await this._getFullStateBlob(accountId);
+      const state = stateBlob.content;
+      for (let i = 0; i < state.optimizations.length; i++) {
+        if (state.optimizations[i].id === optimizationId) {
+          // First confirm that the optimization is one of the allowed statuses
+          const curStatus = state.optimizations[i].status;
+          if (
+            allowedPreviousStatus !== undefined &&
+            !allowedPreviousStatus.has(curStatus)
+          ) {
+            logger.warn(
+              accountId,
+              `Invalid optimization status transition from ${curStatus} to ${newStatus} (pause - ${pause}). Allowed initial statuses are ${new Array(
+                ...allowedPreviousStatus
+              ).join(' ')}`
+            );
+            return false;
+          }
 
-        // Set status, if provided
-        if (newStatus !== undefined && newStatus != null) {
-          state.optimizations[i].status = newStatus;
-          state.optimizations[i].statusMessage = message;
+          // Set status, if provided
+          if (newStatus !== undefined && newStatus != null) {
+            state.optimizations[i].status = newStatus;
+            state.optimizations[i].statusMessage = message;
+          }
+          // Set pause, if provided
+          if (pause === true || pause === false) {
+            state.optimizations[i].pause = pause;
+          }
+          await this.writeBlob(
+            accountId,
+            BlobLocation.DATA,
+            accountId,
+            state,
+            TLSchemas.FULL,
+            stateBlob.generation
+          );
+          return true;
         }
-        // Set pause, if provided
-        if (pause === true || pause === false) {
-          state.optimizations[i].pause = pause;
-        }
-        await this.writeBlob(
-          accountId,
-          BlobLocation.DATA,
-          accountId,
-          state,
-          TLSchemas.FULL,
-          stateBlob.generation
-        );
-        return true;
       }
-    }
-    throw new Error('Optimization not found 5 ' + optimizationId);
+      throw new Error('Optimization not found 5 ' + optimizationId);
+    });
   }
 
   async setOptimizationResultData(accountId, optimizationId, newResults) {
@@ -426,23 +473,25 @@ export default class DatabaseCallsAbstractBlob {
     if (!newResults) {
       return; // No-op
     }
-    const stateBlob = await this._getFullStateBlob(accountId);
-    const state = stateBlob.content;
-    for (let i = 0; i < state.optimizations.length; i++) {
-      if (state.optimizations[i].id === optimizationId) {
-        state.optimizations[i].resultData = newResults;
-        await this.writeBlob(
-          accountId,
-          BlobLocation.DATA,
-          accountId,
-          state,
-          TLSchemas.FULL,
-          stateBlob.generation
-        );
-        return;
+    await this._retryOnConflict(accountId, async () => {
+      const stateBlob = await this._getFullStateBlob(accountId);
+      const state = stateBlob.content;
+      for (let i = 0; i < state.optimizations.length; i++) {
+        if (state.optimizations[i].id === optimizationId) {
+          state.optimizations[i].resultData = newResults;
+          await this.writeBlob(
+            accountId,
+            BlobLocation.DATA,
+            accountId,
+            state,
+            TLSchemas.FULL,
+            stateBlob.generation
+          );
+          return;
+        }
       }
-    }
-    throw new Error('Optimization not found 4 ' + optimizationId + ' ');
+      throw new Error('Optimization not found 4 ' + optimizationId + ' ');
+    });
   }
 
   async getOptimizationStatus(accountId, optimizationId) {
@@ -486,35 +535,38 @@ export default class DatabaseCallsAbstractBlob {
 
   async togglePublicTeam(accountId, teamId, value) {
     logger.log(accountId, 'toggling public team', teamId, value);
-    const stateBlob = await this._getFullStateBlob(accountId);
-    const state = stateBlob.content;
-    for (let i = 0; i < state.teams.length; i++) {
-      const team = state.teams[i];
-      if (team.id === teamId) {
-        team.publicIdEnabled = value;
-        // Generate an id if needed
-        if (team.publicId === undefined) {
-          logger.log(accountId, 'Generating team public id', teamId, value);
-          const generatedPublicId = await SharedLib.idUtils.randomNBitId(128);
+    let generatedPublicId: string | undefined; // Reused if we have to retry
+    await this._retryOnConflict(accountId, async () => {
+      const stateBlob = await this._getFullStateBlob(accountId);
+      const state = stateBlob.content;
+      for (let i = 0; i < state.teams.length; i++) {
+        const team = state.teams[i];
+        if (team.id === teamId) {
+          team.publicIdEnabled = value;
+          // Generate an id if needed
+          if (team.publicId === undefined) {
+            logger.log(accountId, 'Generating team public id', teamId, value);
+            generatedPublicId ??= await SharedLib.idUtils.randomNBitId(128);
+            await this.writeBlob(
+              accountId,
+              BlobLocation.PUBLIC_ID_LOOKUP,
+              generatedPublicId,
+              { accountId, teamId }
+            );
+            team.publicId = generatedPublicId;
+          }
           await this.writeBlob(
             accountId,
-            BlobLocation.PUBLIC_ID_LOOKUP,
-            generatedPublicId,
-            { accountId, teamId }
+            BlobLocation.DATA,
+            accountId,
+            state,
+            TLSchemas.FULL,
+            stateBlob.generation
           );
-          team.publicId = generatedPublicId;
+          return;
         }
-        await this.writeBlob(
-          accountId,
-          BlobLocation.DATA,
-          accountId,
-          state,
-          TLSchemas.FULL,
-          stateBlob.generation
-        );
-        return;
       }
-    }
+    });
   }
 
   async disconnect() {
