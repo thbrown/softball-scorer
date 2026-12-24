@@ -197,12 +197,18 @@ export class InMemoryStorage implements StateStorage {
 const IDB_NAME = 'softball-scorer-db';
 const IDB_VERSION = 1;
 
+// Saving copies the whole state on the main thread, so wait for a pause in editing (but not forever).
+// flush() saves right away, and is called when the page is hidden or closed.
+const SAVE_DELAY_MS = 500;
+const MAX_SAVE_DELAY_MS = 3000;
+
 export class IndexedDBStorage implements StateStorage {
   private db: IDBPDatabase | null = null;
 
   private pendingLocal?: TopLevelClient;
   private pendingAncestor?: TopLevelClient;
-  private flushScheduled = false;
+  private saveTimer: ReturnType<typeof setTimeout> | null = null;
+  private oldestUnsavedEdit = 0;
   private pendingFlush: Promise<void> = Promise.resolve();
 
   async initialize(): Promise<void> {
@@ -268,24 +274,50 @@ export class IndexedDBStorage implements StateStorage {
   }
 
   saveDbState(localState: TopLevelClient, ancestorState: TopLevelClient): void {
+    // Nothing has been loaded yet, so this can't be allowed to replace what's stored
+    if (!this.db) return;
+
     this.pendingLocal = localState;
     this.pendingAncestor = ancestorState;
 
-    if (!this.flushScheduled) {
-      this.flushScheduled = true;
-      this.pendingFlush = Promise.resolve().then(() => this._flush());
+    if (document.hidden) {
+      void this.flush();
+      return;
     }
+
+    const now = Date.now();
+    if (this.saveTimer === null) {
+      this.oldestUnsavedEdit = now;
+    }
+    this._cancelScheduledSave();
+    const latest = this.oldestUnsavedEdit + MAX_SAVE_DELAY_MS;
+    this.saveTimer = setTimeout(
+      () => void this.flush(),
+      Math.min(SAVE_DELAY_MS, Math.max(0, latest - now))
+    );
   }
 
   flush(): Promise<void> {
+    this._cancelScheduledSave();
+    if (this.pendingLocal) {
+      this.pendingFlush = this._flush();
+    }
     return this.pendingFlush;
   }
 
+  private _cancelScheduledSave(): void {
+    if (this.saveTimer !== null) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+  }
+
   private async _flush(): Promise<void> {
-    this.flushScheduled = false;
     if (!this.db || !this.pendingLocal || !this.pendingAncestor) return;
     const local = this.pendingLocal;
     const ancestor = this.pendingAncestor;
+    this.pendingLocal = undefined;
+    this.pendingAncestor = undefined;
     try {
       SharedLib.schemaValidation.validateSchema(local, TLSchemas.CLIENT);
       SharedLib.schemaValidation.validateSchema(ancestor, TLSchemas.CLIENT);
@@ -301,6 +333,9 @@ export class IndexedDBStorage implements StateStorage {
 
   async getDbState(): Promise<DbState | undefined> {
     if (!this.db) return undefined;
+
+    // Otherwise we'd return, and the caller would go back to, a state without the latest edits
+    await this.flush();
 
     const tx = this.db.transaction(['meta', 'state'], 'readonly');
     const [version, localDbState, ancestorDbState] = await Promise.all([
@@ -348,7 +383,7 @@ export class IndexedDBStorage implements StateStorage {
   clearStorage(): void {
     this.pendingLocal = undefined;
     this.pendingAncestor = undefined;
-    this.flushScheduled = false;
+    this._cancelScheduledSave();
     if (!this.db) return;
     Promise.all([
       this.db.clear('meta'),

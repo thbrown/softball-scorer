@@ -58,8 +58,7 @@ export default class MainContainer extends expose.Component<MainContainerProps, 
   async componentDidMount() {
     // TODO: if(test) logic should be removed and we should find a way to mock problematic APIs
     if (!this.props.test) {
-      await getGlobalState().storage.initialize();
-      await getGlobalState().loadLocalState();
+      await getGlobalState().initialize();
 
       // Reload from storage each time after the window regains focus
       window.addEventListener(
