@@ -1,4 +1,4 @@
-import type { TopLevelClient } from 'shared-lib';
+import SharedLib, { type TopLevelClient } from 'shared-lib';
 
 /**
  * The part of the state that was changed, added or removed, e.g. `['teams', teamId, 'games', gameId]` or `['account']`.
@@ -173,4 +173,59 @@ export function copyWithChanges(
   };
 
   return copyItem(state, base, '', changes);
+}
+
+/**
+ * Returns `base` with some of the changes that lead to `state`: about `maxSize` characters of them, and at least one.
+ * Doing this again with the result as the new `base` ends up at `state`.
+ *
+ * The result only has complete items in it, except that a team may be missing some of its games. It shares its parts with both
+ * inputs, so none of them may be modified.
+ */
+export function takePage(
+  base: TopLevelClient,
+  state: TopLevelClient,
+  maxSize: number
+): TopLevelClient {
+  let used = 0;
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const pickItems = (baseItem: any, item: any, list: string) => {
+    const result = { ...item };
+    for (const name of LISTS[list]) {
+      result[name] = pickList(baseItem?.[name] ?? [], item[name] ?? [], name);
+    }
+    return result;
+  };
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const pickList = (baseItems: any[], items: any[], name: string) => {
+    const baseById = new Map(baseItems.map((item) => [item.id, item]));
+    return items.flatMap((item) => {
+      const baseItem = baseById.get(item.id);
+      const isUnchanged =
+        baseItem === item ||
+        (baseItem && SharedLib.objectMerge.diff(baseItem, item).length === 0);
+      if (isUnchanged) return [baseItem];
+
+      const size = JSON.stringify(item).length;
+      const isFull = used > 0 && used + size > maxSize;
+      if (LISTS[name] && (isFull || size > maxSize) && used < maxSize) {
+        return [pickItems(baseItem, item, name)];
+      }
+      if (isFull) return baseItem ? [baseItem] : [];
+      used += size;
+      return [item];
+    });
+  };
+
+  // Games refer to players, and optimizations to both, so other devices should get to see them in that order
+  const players = pickList(base.players, state.players, 'players');
+  const teams = pickList(base.teams, state.teams, 'teams');
+  const optimizations = pickList(
+    base.optimizations,
+    state.optimizations,
+    'optimizations'
+  );
+  return { ...state, players, teams, optimizations };
 }

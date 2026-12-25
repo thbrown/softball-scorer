@@ -184,55 +184,142 @@ describe('Sync', () => {
     expectInSync();
   });
 
-  it('syncs a random mix of edits here, elsewhere and during syncs', async () => {
-    let seed = 1;
-    const random = (n) => {
-      seed = (seed * 48271) % 2147483647;
-      return seed % n;
-    };
-    const pick = (list) => list[random(list.length)];
-    const editLocal = () => {
-      const state = client.getLocalState();
-      const team = pick(state.teams);
-      const game = team && pick(team.games);
-      switch (random(6)) {
-        case 0:
-          return client.addTeam(`T${seed}`);
-        case 1:
-          return team && client.addGame(team.id, `G${seed}`);
-        case 2:
-          return game && client.removeGame(game.id);
-        case 3:
-          return (
-            game && client.addPlateAppearance(pick(state.players).id, game.id)
-          );
-        case 4:
-          return client.addPlayer(`P${seed}`, 'F');
-        default:
-          return (
-            game && client.setGameLineup(game.id, [pick(state.players).id])
-          );
+  describe('that is too large for one request', () => {
+    const addLargeTeam = (name, games = 30) => {
+      const team = client.addTeam(name);
+      for (let i = 0; i < games; i++) {
+        const game = client.addGame(team.id, `Opponent ${i}`);
+        const player = client.getLocalState().players[i % 5];
+        for (let j = 0; j < 5; j++)
+          client.addPlateAppearance(player.id, game.id);
       }
+      return team;
     };
-    const editRemote = () => {
-      pick(server.state.players).name = `Remote ${seed}`;
-      const team = pick(server.state.teams);
-      if (random(2)) team.name = `Remote ${seed}`;
-    };
-    for (let round = 0; round < 60; round++) {
-      for (let i = random(4); i > 0; i--) editLocal();
-      if (random(3) === 0) editRemote();
-      const during = random(3);
+
+    beforeEach(() => {
+      client.maxUploadSize = 5000;
+    });
+
+    it('is sent in several, without splitting games', async () => {
+      addLargeTeam('Large');
+      addLargeTeam('Large 2');
+      client.addPlayer('New', 'F');
+      const games = new Map(
+        client
+          .getLocalState()
+          .teams.flatMap((team) => team.games)
+          .map((game) => [game.id, clone(game)])
+      );
       server.duringRequest = () => {
-        server.duringRequest = () => {};
-        for (let i = during; i > 0; i--) editLocal();
+        // What the previous request left on the server
+        for (const game of server.state.teams.flatMap((team) => team.games)) {
+          expect(game).toEqual(games.get(game.id));
+        }
       };
-      expect(await client.sync(), `round ${round}`).toEqual(200);
-      server.duringRequest = () => {};
-      expect(await client.sync(), `round ${round}`).toEqual(200);
+      expect(await client.sync()).toEqual(200);
+      expect(server.requests.length).toBeGreaterThan(5);
+      for (const request of server.requests) {
+        expect(JSON.stringify(request.patch).length).toBeLessThan(7000);
+      }
       expectInSync();
-    }
+      expect(server.state).toEqual(clone(client.getLocalState()));
+    });
+
+    it('continues where it was interrupted', async () => {
+      addLargeTeam('Large');
+      let requests = 0;
+      server.duringRequest = () => {
+        if (++requests === 3) throw new Error('-1');
+      };
+      await client.sync();
+      const { games } = server.state.teams.find((t) => t.name === 'Large');
+      expect(games.length).toBeGreaterThan(0);
+      expect(games.length).toBeLessThan(30);
+      const before = server.requests.length;
+      expect(await client.sync()).toEqual(200);
+      const sentAgain = JSON.stringify(server.requests.slice(before));
+      expect(sentAgain).not.toContain(`$${games[0].id}`);
+      expectInSync();
+    });
+
+    it('sends an item that is larger than the limit on its own', async () => {
+      client.addPlayer('A', 'F');
+      client.addOptimization('x'.repeat(20000));
+      client.addPlayer('B', 'F');
+      expect(await client.sync()).toEqual(200);
+      expectInSync();
+    });
+
+    it('sends deletions', async () => {
+      const team = addLargeTeam('Large');
+      await client.sync();
+      const { games } = client.getTeam(team.id);
+      for (const { id } of games.slice(0, 20)) client.removeGame(id);
+      addLargeTeam('Other');
+      expect(await client.sync()).toEqual(200);
+      expect(
+        server.state.teams.find((t) => t.id === team.id).games
+      ).toHaveLength(10);
+      expectInSync();
+    });
   });
+
+  it.each([
+    ['', undefined],
+    [' in small pages', 300],
+  ])(
+    'syncs a random mix of edits here, elsewhere and during syncs%s',
+    async (_name, pageSize) => {
+      client.maxUploadSize = pageSize ?? client.maxUploadSize;
+      let seed = 1;
+      const random = (n) => {
+        seed = (seed * 48271) % 2147483647;
+        return seed % n;
+      };
+      const pick = (list) => list[random(list.length)];
+      const editLocal = () => {
+        const state = client.getLocalState();
+        const team = pick(state.teams);
+        const game = team && pick(team.games);
+        switch (random(6)) {
+          case 0:
+            return client.addTeam(`T${seed}`);
+          case 1:
+            return team && client.addGame(team.id, `G${seed}`);
+          case 2:
+            return game && client.removeGame(game.id);
+          case 3:
+            return (
+              game && client.addPlateAppearance(pick(state.players).id, game.id)
+            );
+          case 4:
+            return client.addPlayer(`P${seed}`, 'F');
+          default:
+            return (
+              game && client.setGameLineup(game.id, [pick(state.players).id])
+            );
+        }
+      };
+      const editRemote = () => {
+        pick(server.state.players).name = `Remote ${seed}`;
+        const team = pick(server.state.teams);
+        if (random(2)) team.name = `Remote ${seed}`;
+      };
+      for (let round = 0; round < 60; round++) {
+        for (let i = random(4); i > 0; i--) editLocal();
+        if (random(3) === 0) editRemote();
+        const during = random(3);
+        server.duringRequest = () => {
+          server.duringRequest = () => {};
+          for (let i = during; i > 0; i--) editLocal();
+        };
+        expect(await client.sync(), `round ${round}`).toEqual(200);
+        server.duringRequest = () => {};
+        expect(await client.sync(), `round ${round}`).toEqual(200);
+        expectInSync();
+      }
+    }
+  );
 
   it('waits for the saved state before syncing', async () => {
     const saved = {

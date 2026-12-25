@@ -16,6 +16,7 @@ import { createBrowserStorage } from './browser-storage';
 import {
   copyWithChanges,
   getChangesFromPatch,
+  takePage,
   type Change,
 } from './state-changes';
 
@@ -63,6 +64,8 @@ const INITIAL_STATE: TopLevelClient = {
 
 const SYNC_DELAY_MS = 10000;
 const SYNC_TIMEOUT_MS = 60000; // Syncs can be much larger than other requests
+// Anything larger is sent in several syncs. The server accepts more (32 MB), for items that are larger than this on their own.
+const MAX_UPLOAD_SIZE = 4 * 1024 * 1024;
 
 /**
  * Give the page a chance to respond between expensive steps. Skipped when the page is hidden: nobody is waiting on it,
@@ -183,6 +186,7 @@ export class GlobalState {
   editCount: number;
   unsyncedChanges?: KnownChanges; // Undefined means anything may have changed
   changesDuringSync?: Change[];
+  maxUploadSize: number;
 
   constructor(
     stateContainer?: StateContainer,
@@ -234,6 +238,7 @@ export class GlobalState {
     this.initialLoad = Promise.resolve();
     this.isLoaded = false;
     this.editCount = 0;
+    this.maxUploadSize = MAX_UPLOAD_SIZE;
   }
 
   getNewGame(
@@ -316,21 +321,40 @@ export class GlobalState {
       const localState = this.getLocalState();
       const ancestorState = this.getAncestorState();
       const unsyncedChanges = this._getUnsyncedChanges();
-      const localStateCopyPreRequest: TopLevelClient = unsyncedChanges
+      let localStateCopyPreRequest: TopLevelClient = unsyncedChanges
         ? copyWithChanges(localState, ancestorState, unsyncedChanges)
         : JSON.parse(JSON.stringify(localState));
       this.changesDuringSync = [];
 
       // Get the patch ready to send to the server. This works from the copy because the user can keep editing in between steps.
       await letPageRespond();
+      let patch = SharedLib.objectMerge.diff(
+        ancestorState,
+        localStateCopyPreRequest
+      );
+
+      // Too much for one request? Then sync as if the user had only made some of the changes so far. The rest is handled like
+      // edits made during the request, and sent by the next sync, which follows right after this one.
+      const isPartial = JSON.stringify(patch).length > this.maxUploadSize;
+      const unsentChanges = isPartial
+        ? (unsyncedChanges ?? getChangesFromPatch(patch))
+        : [];
+      if (isPartial) {
+        await letPageRespond();
+        localStateCopyPreRequest = takePage(
+          ancestorState,
+          localStateCopyPreRequest,
+          this.maxUploadSize
+        );
+        patch = SharedLib.objectMerge.diff(
+          ancestorState,
+          localStateCopyPreRequest
+        );
+      }
+      await letPageRespond();
       const checksum = await SharedLib.commonUtils.getHashWithPauses(
         localStateCopyPreRequest,
         letPageRespond
-      );
-      await letPageRespond();
-      const patch = SharedLib.objectMerge.diff(
-        ancestorState,
-        localStateCopyPreRequest
       );
       const body = {
         checksum,
@@ -367,10 +391,16 @@ export class GlobalState {
         if (serverHasNoUpdates) {
           console.log('[SYNC] Sync was successful! No updates from server');
           this.setAncestorState(localStateCopyPreRequest);
-          this._setUnsyncedChanges(this.changesDuringSync);
+          this._setUnsyncedChanges(
+            unsentChanges &&
+              this.changesDuringSync && [
+                ...unsentChanges,
+                ...this.changesDuringSync,
+              ]
+          );
           reRender();
           this._saveAfterSync(patch);
-          return this._finishSync(response.status);
+          return await this._finishSyncOrContinue(response.status, isPartial);
         }
 
         // Update the ancestor if updates were received from the server
@@ -503,7 +533,7 @@ export class GlobalState {
         throw new Error(String(response.status));
       }
 
-      return this._finishSync(response.status);
+      return await this._finishSyncOrContinue(response.status, isPartial);
     } catch (err) {
       // We might be able to re-try some problems, like if the network is temporarily out
       this._setSyncState(SYNC_STATUS_ENUM.PENDING, false); // Assume re-try
@@ -586,6 +616,17 @@ export class GlobalState {
     console.log('[SYNC] Local state was replaced during sync, retrying');
     this._finishSync(status);
     return await this.sync(fullSync);
+  }
+
+  /** Callers of sync expect everything to be on the server when it's done */
+  async _finishSyncOrContinue(
+    status: number,
+    isPartial: boolean
+  ): Promise<number | undefined> {
+    this._finishSync(status);
+    if (!isPartial) return status;
+    console.log('[SYNC] Part of the changes were sent, continuing');
+    return await this.sync();
   }
 
   _finishSync(status: number): number {
