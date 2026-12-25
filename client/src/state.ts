@@ -62,6 +62,7 @@ const INITIAL_STATE: TopLevelClient = {
 };
 
 const SYNC_DELAY_MS = 10000;
+const SYNC_TIMEOUT_MS = 60000; // Syncs can be much larger than other requests
 
 /**
  * Give the page a chance to respond between expensive steps. Skipped when the page is hidden: nobody is waiting on it,
@@ -343,7 +344,9 @@ export class GlobalState {
       const response = await this.requestAuth(
         'POST',
         'server/sync',
-        JSON.stringify(body)
+        JSON.stringify(body),
+        undefined,
+        SYNC_TIMEOUT_MS
       );
 
       if (response.status === 200) {
