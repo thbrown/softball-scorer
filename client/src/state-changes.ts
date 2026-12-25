@@ -102,3 +102,75 @@ export function getChangedParts(
   };
   return pick(state, '', changes);
 }
+
+/**
+ * Returns a deep copy of `state`, but faster: everything that's not in `changes` is taken from `base` instead of being copied.
+ * objectMerge.diff skips the parts that two states share, so comparing the result to `base` is fast too.
+ *
+ * `base` must be the same as `state` except for `changes`, and like the result it must never be modified.
+ */
+export function copyWithChanges(
+  state: TopLevelClient,
+  base: TopLevelClient,
+  changes: Change[]
+): TopLevelClient {
+  const copy = (value: unknown) =>
+    value === undefined ? undefined : JSON.parse(JSON.stringify(value));
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const copyItem = (
+    item: any,
+    baseItem: any,
+    list: string,
+    inside: Change[]
+  ) => {
+    const lists = LISTS[list] ?? [];
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const result: any = {};
+    for (const key of Object.keys(item)) {
+      result[key] = lists.includes(key)
+        ? copyList(
+            item[key],
+            baseItem[key],
+            key,
+            inside.filter((c) => c[0] === key)
+          )
+        : copy(item[key]);
+    }
+    return result;
+  };
+
+  // Which items there are, and their order, always comes from `items`
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const copyList = (
+    items: any,
+    baseItems: any,
+    name: string,
+    relevant: Change[]
+  ) => {
+    if (!Array.isArray(items) || !Array.isArray(baseItems)) return copy(items);
+    const baseById = new Map(baseItems.map((item) => [item.id, item]));
+    if (
+      baseById.size !== baseItems.length ||
+      new Set(items.map((item) => item.id)).size !== items.length
+    ) {
+      return copy(items); // Ids are repeated, so they don't tell us which item is which
+    }
+
+    const changesById = new Map<string | number, Change[]>();
+    for (const [, id, ...rest] of relevant) {
+      if (id === undefined) continue; // Only the order changed
+      const inside = changesById.get(id);
+      if (inside) inside.push(rest);
+      else changesById.set(id, [rest]);
+    }
+    return items.map((item) => {
+      const baseItem = baseById.get(item.id);
+      const inside = changesById.get(item.id);
+      if (!baseItem || inside?.some((c) => c.length === 0)) return copy(item);
+      return inside ? copyItem(item, baseItem, name, inside) : baseItem;
+    });
+  };
+
+  return copyItem(state, base, '', changes);
+}

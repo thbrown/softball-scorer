@@ -150,6 +150,90 @@ describe('Sync', () => {
     expectInSync();
   });
 
+  it('sends edits again if they did not arrive the first time', async () => {
+    await client.sync();
+    client.addTeam('Offline');
+    server.duringRequest = () => {
+      server.duringRequest = () => {};
+      throw new Error('-1');
+    };
+    await client.sync();
+    expect(teamNames(server.state)).not.toContain('Offline');
+    client.addTeam('Later');
+    await client.sync();
+    expect(teamNames(server.state)).toEqual(
+      expect.arrayContaining(['Offline', 'Later'])
+    );
+    expectInSync();
+  });
+
+  it('sends everything after an edit of unknown size, even one made during a sync', async () => {
+    await client.sync();
+    client.addTeam('Small');
+    server.duringRequest = () => {
+      server.duringRequest = () => {};
+      const imported = clone(client.getLocalState());
+      imported.players[0].name = 'Imported';
+      Object.assign(client.getLocalState(), imported);
+      client._onEdit();
+    };
+    await client.sync();
+    client.addTeam('Small 2');
+    await client.sync();
+    expect(server.state.players[0].name).toEqual('Imported');
+    expectInSync();
+  });
+
+  it('syncs a random mix of edits here, elsewhere and during syncs', async () => {
+    let seed = 1;
+    const random = (n) => {
+      seed = (seed * 48271) % 2147483647;
+      return seed % n;
+    };
+    const pick = (list) => list[random(list.length)];
+    const editLocal = () => {
+      const state = client.getLocalState();
+      const team = pick(state.teams);
+      const game = team && pick(team.games);
+      switch (random(6)) {
+        case 0:
+          return client.addTeam(`T${seed}`);
+        case 1:
+          return team && client.addGame(team.id, `G${seed}`);
+        case 2:
+          return game && client.removeGame(game.id);
+        case 3:
+          return (
+            game && client.addPlateAppearance(pick(state.players).id, game.id)
+          );
+        case 4:
+          return client.addPlayer(`P${seed}`, 'F');
+        default:
+          return (
+            game && client.setGameLineup(game.id, [pick(state.players).id])
+          );
+      }
+    };
+    const editRemote = () => {
+      pick(server.state.players).name = `Remote ${seed}`;
+      const team = pick(server.state.teams);
+      if (random(2)) team.name = `Remote ${seed}`;
+    };
+    for (let round = 0; round < 60; round++) {
+      for (let i = random(4); i > 0; i--) editLocal();
+      if (random(3) === 0) editRemote();
+      const during = random(3);
+      server.duringRequest = () => {
+        server.duringRequest = () => {};
+        for (let i = during; i > 0; i--) editLocal();
+      };
+      expect(await client.sync(), `round ${round}`).toEqual(200);
+      server.duringRequest = () => {};
+      expect(await client.sync(), `round ${round}`).toEqual(200);
+      expectInSync();
+    }
+  });
+
   it('waits for the saved state before syncing', async () => {
     const saved = {
       local: clone(client.getLocalState()),

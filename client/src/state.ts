@@ -13,7 +13,11 @@ import StateIndex from 'state-index';
 import StateContainer from 'state-container';
 import { LsMigrationError, LsSchemaVersionError } from './state-errors';
 import { createBrowserStorage } from './browser-storage';
-import { getChangesFromPatch, type Change } from './state-changes';
+import {
+  copyWithChanges,
+  getChangesFromPatch,
+  type Change,
+} from './state-changes';
 
 import dialog from 'dialog';
 import {
@@ -94,6 +98,13 @@ const decoratePlateAppearance = (pa: PlateAppearance, game?: Game) => ({
   date: game?.date,
 });
 
+/** Remembers how two states differ, so that we don't have to compare them. Only valid while both are still in use. */
+interface KnownChanges {
+  local: TopLevelClient;
+  ancestor: TopLevelClient;
+  changes: Change[];
+}
+
 export interface StatsObject {
   id?: string;
   name?: string;
@@ -169,6 +180,8 @@ export class GlobalState {
   initialLoad: Promise<void>; // Syncs wait for this
   isLoaded: boolean;
   editCount: number;
+  unsyncedChanges?: KnownChanges; // Undefined means anything may have changed
+  changesDuringSync?: Change[];
 
   constructor(
     stateContainer?: StateContainer,
@@ -298,12 +311,14 @@ export class GlobalState {
     this.syncTimerTimestamp = null;
     this._setSyncState(SYNC_STATUS_ENUM.IN_PROGRESS, false);
     try {
-      // Save a deep copy of the local state
-      const localStateCopyPreRequest = JSON.parse(
-        JSON.stringify(this.getLocalState())
-      );
+      // Save a deep copy of the local state. Parts that are the same in the ancestor are shared with it if we know which.
       const localState = this.getLocalState();
       const ancestorState = this.getAncestorState();
+      const unsyncedChanges = this._getUnsyncedChanges();
+      const localStateCopyPreRequest: TopLevelClient = unsyncedChanges
+        ? copyWithChanges(localState, ancestorState, unsyncedChanges)
+        : JSON.parse(JSON.stringify(localState));
+      this.changesDuringSync = [];
 
       // Get the patch ready to send to the server. This works from the copy because the user can keep editing in between steps.
       await letPageRespond();
@@ -349,6 +364,7 @@ export class GlobalState {
         if (serverHasNoUpdates) {
           console.log('[SYNC] Sync was successful! No updates from server');
           this.setAncestorState(localStateCopyPreRequest);
+          this._setUnsyncedChanges(this.changesDuringSync);
           reRender();
           this._saveAfterSync(patch);
           return this._finishSync(response.status);
@@ -466,6 +482,9 @@ export class GlobalState {
         // a patch with deletions possibly resulting in data loss.
         if (tempAncestor) {
           this.setAncestorState(tempAncestor);
+          this._setUnsyncedChanges(
+            getChangesFromPatch(localChangesDuringRequest)
+          );
         }
 
         reRender();
@@ -2193,10 +2212,17 @@ export class GlobalState {
   /**
    * Call this after every edit.
    * @param changes What was edited. This is only an optimization: without it the whole state gets saved. But if it's given it
-   * must include everything that was edited, or some of it won't be saved until the next sync.
+   * must include everything that was edited, or some of it won't be saved or synced.
    */
   _onEdit(...changes: Change[]): void {
     this.editCount++;
+    if (changes.length > 0) {
+      this.unsyncedChanges?.changes.push(...changes);
+      this.changesDuringSync?.push(...changes);
+    } else {
+      this.unsyncedChanges = undefined;
+      this.changesDuringSync = undefined;
+    }
     reRender();
     this.storage.saveDbState(
       this.getLocalState(),
@@ -2204,6 +2230,24 @@ export class GlobalState {
       changes.length > 0 ? { local: changes, ancestor: [] } : undefined
     );
     this.scheduleSync();
+  }
+
+  /** What's different between the local state and the ancestor, or undefined if we'd have to compare them to find out */
+  _getUnsyncedChanges(): Change[] | undefined {
+    const known = this.unsyncedChanges;
+    // Either state may have been replaced, e.g. by loading it from storage
+    return known?.local === this.getLocalState() &&
+      known.ancestor === this.getAncestorState()
+      ? known.changes
+      : undefined;
+  }
+
+  _setUnsyncedChanges(changes?: Change[]): void {
+    this.unsyncedChanges = changes && {
+      local: this.getLocalState(),
+      ancestor: this.getAncestorState(),
+      changes: [...changes],
+    };
   }
 
   // These return nothing, i.e. everything may have changed, if the item can't be found

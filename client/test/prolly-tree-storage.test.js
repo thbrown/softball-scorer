@@ -7,7 +7,7 @@ import { GlobalState } from 'state';
 import StateContainer from 'state-container';
 import { IndexedDBStorage } from '../src/state-storage';
 import { ProllyTreeStorage } from '../src/prolly-tree-storage';
-import { getChangesFromPatch } from '../src/state-changes';
+import { copyWithChanges, getChangesFromPatch } from '../src/state-changes';
 import mockData from './mock.json';
 
 const clone = (v) => JSON.parse(JSON.stringify(v));
@@ -54,7 +54,24 @@ describe('Prolly tree storage', () => {
 
   afterEach(() => vi.restoreAllMocks());
 
-  it('saves every kind of edit, by saving only what changed', async () => {
+  it('saves and syncs every kind of edit, by looking only at what changed', async () => {
+    let server = clone(state.getLocalState());
+    vi.spyOn(network, 'request').mockImplementation(async (_m, _u, json) => {
+      server = SharedLib.objectMerge.patch(
+        server,
+        JSON.parse(json).patch,
+        true
+      );
+      const checksum = SharedLib.commonUtils.getHash(server);
+      return { status: 200, body: { checksum } };
+    });
+    const expectSynced = async () => {
+      expect(state._getUnsyncedChanges()).toBeDefined(); // i.e. it won't compare everything
+      expect(await state.sync()).toEqual(200);
+      expect(server).toEqual(clone(state.getLocalState()));
+      expect(state.getAncestorState()).toEqual(server);
+    };
+    await state.sync(); // The first one always compares everything
     forbidSavingEverything(state.storage);
     const s = state;
     let team, team2, game, game2, player, player2, optimization, pa, override;
@@ -142,6 +159,8 @@ describe('Prolly tree storage', () => {
       edit();
       expect(JSON.stringify(state.getLocalState()), name).not.toEqual(before);
       try {
+        await expectSaved();
+        await expectSynced();
         await expectSaved();
       } catch (e) {
         e.message = `${name}: ${e.message}`;
@@ -352,5 +371,41 @@ describe('getChangesFromPatch', () => {
     expect(getChangesFromPatch(paths.map((path) => ({ path })))).toEqual(
       expected
     );
+  });
+});
+
+describe('copyWithChanges', () => {
+  const base = clone(mockData);
+  const team = base.teams.find((t) => t.games.length > 1);
+
+  it('shares what did not change, and copies what did', () => {
+    const state = clone(base);
+    const edited = state.teams.find((t) => t.id === team.id);
+    edited.games[1].opponent = 'Edited';
+    const copy = copyWithChanges(state, base, [
+      ['teams', team.id, 'games', edited.games[1].id],
+    ]);
+    expect(copy).toEqual(state);
+    const copiedTeam = copy.teams.find((t) => t.id === team.id);
+    expect(copiedTeam.games[0]).toBe(team.games[0]);
+    expect(copy.players[0]).toBe(base.players[0]);
+
+    // Later edits must not reach the copy
+    edited.games[1].opponent = 'Edited again';
+    expect(copiedTeam.games[1].opponent).toEqual('Edited');
+  });
+
+  it('follows additions, removals and a new order without being told', () => {
+    const state = clone(base);
+    state.players.reverse();
+    state.players.pop();
+    state.players.push({ ...state.players[0], id: 'new' });
+    expect(copyWithChanges(state, base, [['players']])).toEqual(state);
+  });
+
+  it('copies a list with repeated ids', () => {
+    const state = clone(base);
+    state.players.push({ ...state.players[0], name: 'Twin' });
+    expect(copyWithChanges(state, base, [])).toEqual(state);
   });
 });
