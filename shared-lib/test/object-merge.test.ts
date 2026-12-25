@@ -1,4 +1,4 @@
-import { test, expect } from 'vitest';
+import { describe, test, expect } from 'vitest';
 import objectMerge from '../utils/object-merge';
 import * as utils from '../utils/common-utils';
 
@@ -361,14 +361,8 @@ test('Tolerate misplaced &order keys', () => {
   expect(utils.sortJson(output)).toEqual(utils.sortJson(expected));
 });
 
-test('Tolerate only &order keys - I don`t think this actually happens', () => {
-  let expected = {};
-  let input = {
-    '&order': {},
-  };
-
-  let output = objectMerge._fromRFC6902(input);
-  expect(utils.sortJson(output)).toEqual(utils.sortJson(expected));
+test('Only an &order key is an empty array', () => {
+  expect(objectMerge._fromRFC6902({ '&order': {} })).toEqual([]);
 });
 
 test('Create and restore RFC6902 compatible nested document', () => {
@@ -583,4 +577,78 @@ test('DIFF: Only looks at what changed, wherever that is', () => {
     expect(objectMerge.patch(before, patch)).toEqual(after);
     expect(patch.length).toBeLessThan(8);
   }
+});
+
+describe('PATCH: Edits and deletions of the same thing', () => {
+  const pa = (id: string) => ({ id, result: '1B' });
+  const game = (id: string) => ({
+    id,
+    lineup: ['p1'],
+    plateAppearances: [pa(id + 'pa')],
+  });
+  const base = {
+    teams: [
+      { id: 't1', games: [game('g1')] },
+      { id: 't2', games: [game('g2'), game('g3')] },
+    ],
+  };
+  type State = typeof base;
+
+  const deleteTeam = (s: State) => s.teams.splice(0, 1);
+  const deleteOnlyGame = (s: State) => s.teams[0].games.splice(0, 1);
+  const deleteGame = (s: State) => s.teams[1].games.splice(0, 1);
+  const addTo = (team: number, game: number) => (s: State) =>
+    s.teams[team].games[game].plateAppearances.push(pa('new'));
+  const ids = (list: { id: string }[]) => list.map((item) => item.id);
+
+  // Each is run both ways around: either edit may reach the server first
+  const merge = (first: (s: State) => void, second: (s: State) => void) => {
+    const [server, client] = [structuredClone(base), structuredClone(base)];
+    first(server);
+    second(client);
+    return objectMerge.patch(
+      server,
+      objectMerge.diff(base, client),
+      true
+    ) as State;
+  };
+
+  test.each([
+    [
+      'add a game to a deleted team',
+      deleteTeam,
+      (s: State) => s.teams[0].games.push(game('new')),
+    ],
+    ['add to a game in a deleted team', deleteTeam, addTo(0, 0)],
+    ['add to a deleted game', deleteGame, addTo(1, 0)],
+    ['add to the only game, which was deleted', deleteOnlyGame, addTo(0, 0)],
+  ])('%s: the deletion wins', (_name, remove, add) => {
+    const expected = structuredClone(base);
+    remove(expected);
+    expect(merge(remove, add)).toEqual(expected);
+    expect(merge(add, remove)).toEqual(expected);
+  });
+
+  test('add to a list whose only item was deleted', () => {
+    const addGame = (s: State) => s.teams[0].games.push(game('new'));
+    for (const merged of [
+      merge(deleteOnlyGame, addGame),
+      merge(addGame, deleteOnlyGame),
+    ]) {
+      expect(ids(merged.teams[0].games)).toEqual(['new']);
+    }
+  });
+
+  test('add to a lineup that was cleared', () => {
+    const clear = (s: State) => (s.teams[0].games[0].lineup = []);
+    const add = (s: State) => s.teams[0].games[0].lineup.push('p2');
+    expect(merge(clear, add).teams[0].games[0].lineup).toEqual(['p2']);
+    // Clearing replaces the whole lineup, whatever is in it by then
+    expect(merge(add, clear).teams[0].games[0].lineup).toEqual([]);
+  });
+
+  test('delete different games until none are left', () => {
+    const merged = merge(deleteGame, (s) => s.teams[1].games.splice(1, 1));
+    expect(merged.teams[1].games).toEqual([]);
+  });
 });
