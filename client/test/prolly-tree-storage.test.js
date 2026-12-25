@@ -259,6 +259,32 @@ describe('Prolly tree storage', () => {
     expect(await state.storage.getDbState()).toBeUndefined();
   });
 
+  it('loads the new state if another tab replaces it while loading', async () => {
+    const otherTab = new ProllyTreeStorage();
+    await otherTab.initialize();
+    const get = otherTab.store.get.bind(otherTab.store);
+    otherTab.store.get = async () => {
+      otherTab.store.get = get;
+      state.addTeam('Newer');
+      await state.storage.flush();
+      throw new Error('Blob not found');
+    };
+    const { local } = await otherTab.getDbState();
+    expect(local.teams.map((t) => t.name)).toContain('Newer');
+  });
+
+  it('does not leave old data behind', async () => {
+    const count = async () =>
+      (await state.storage.store.adapter.listBlobs('')).length;
+    const team = state.getAllTeams()[0];
+    const before = await count();
+    for (let i = 0; i < 30; i++) {
+      state.replaceTeam(team.id, { ...team, name: `Name ${i}` });
+      await state.storage.flush();
+    }
+    expect(await count()).toEqual(before);
+  });
+
   it('never leaves a half replaced state', async () => {
     const before = await loadFresh();
     const { store } = state.storage;

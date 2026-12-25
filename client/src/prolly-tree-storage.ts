@@ -23,7 +23,6 @@ const DATABASE = 'softball-scorer-prolly-db';
 const CHUNK_SIZE = 8 * 1024;
 // Saving is cheap here, this is just so that typing or a burst of taps doesn't save each time
 const SAVE_DELAY_MS = 150;
-const CLEANUP_DELAY_MS = 30000;
 
 type Slot = 'a' | 'b';
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -36,8 +35,10 @@ const toPlainJson = (value: Json): Json => JSON.parse(JSON.stringify(value));
 /**
  * Saves only what changed, so it takes about as long for a huge account as for a small one.
  *
- * The local and ancestor states are kept as two documents that share whatever they have in common. They can't be written
- * at the same time, and an ancestor that has something the local state doesn't means "the user deleted this". So:
+ * The local and ancestor states are kept as two separate documents. That takes twice the space of letting them share what
+ * they have in common (sharedChunks), but it's just as fast, and old data is deleted right away instead of by `gc`.
+ *
+ * The two can't be written at the same time, and an ancestor that has something the local state doesn't means "the user deleted this". So:
  * - Changes are written to the local state first. If we only get to see half of a save, it's then either something that looks
  *   new, or something that's already deleted.
  * - Replacing everything is done in the slot that's not in use. Switching to that slot is a single write.
@@ -72,7 +73,6 @@ export class ProllyTreeStorage implements StateStorage {
         this.knownVersion = undefined; // The app hasn't seen this state yet
       }
     }
-    setTimeout(() => void this.cleanUp(), CLEANUP_DELAY_MS);
   }
 
   private async openStore(): Promise<void> {
@@ -84,7 +84,6 @@ export class ProllyTreeStorage implements StateStorage {
       ]);
     this.store = new ProllyTreeStore({
       adapter: new IndexedDbStorageAdapter({ database: DATABASE }),
-      sharedChunks: true,
       initialState: {
         overheadLatency: 0,
         perKbLatency: 0,
@@ -318,6 +317,10 @@ export class ProllyTreeStorage implements StateStorage {
       this.knownVersion = version;
       return state;
     } catch (e) {
+      if ((await this.getVersion(slot)) !== version) {
+        // Another tab deleted what we were reading, because it saved something newer
+        return await this.getDbState();
+      }
       console.warn(e);
       throw new LsMigrationError('Bad data in prolly tree storage');
     }
@@ -356,18 +359,6 @@ export class ProllyTreeStorage implements StateStorage {
     }
   }
 
-  /** Saving never deletes what it replaced, since the other state may still be using it */
-  private async cleanUp(): Promise<void> {
-    try {
-      const slot = await this.getSlot();
-      if (!slot) return;
-      const deleted = await this.store.gc(this.key(slot, 'local'));
-      console.log('[PROLLY] Cleaned up', deleted);
-    } catch (e) {
-      console.warn('[PROLLY] Clean up failed:', e);
-    }
-  }
-
   // =============== | EVERYTHING ELSE | ===================
 
   saveApplicationState(
@@ -386,7 +377,7 @@ export class ProllyTreeStorage implements StateStorage {
     this.pending = undefined;
     this.pendingChanges = { local: [], ancestor: [] };
     this.knownVersion = undefined;
-    // After any save that's still running, or that would bring the state back. What's in the slot is cleaned up later.
+    // After any save that's still running, or that would bring the state back. What's in the slot is replaced later.
     this.lastFlush = this.lastFlush
       .then(() => this.classic.clearAll())
       .catch((e) => console.error('[PROLLY] clear failed:', e));
