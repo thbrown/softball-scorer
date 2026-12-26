@@ -324,12 +324,13 @@ const patch = function (
         let lastPathElement = splitPath[splitPath.length - 1];
         let firstChar = lastPathElement.substring(0, 1);
         // These prefixes indicate we should be working with an object (that should have been converted from an array by _toRFC6902(...))
-        if (firstChar === '#' || firstChar === '$') {
-          // It's actually an empty array of id'd objects! We want that to be {} instead of []. Fix it.
+        if (['#', '$', '%', '@'].includes(firstChar)) {
+          // It's actually an empty array of id'd objects! We want that to be an object instead of []. Fix it.
+          // The patch may only have the order of the items that it adds, so there must be something to add that to.
           if (oneUpPath.trim() === '') {
-            toPatch = {}; // JSON pointer cant set the root, so we'll set it directly
+            toPatch = { '&order': {} }; // JSON pointer cant set the root, so we'll set it directly
           } else {
-            jsonPointer.set(toPatch, oneUpPath, {});
+            jsonPointer.set(toPatch, oneUpPath, { '&order': {} });
           }
         }
       }
@@ -340,15 +341,9 @@ const patch = function (
   if (skipOperationOnNonExistent) {
     let updatedPatch: Operation[] = [];
     for (let patchStep of patchObj) {
-      // Keep any add operations
-      if (patchStep.op === 'add') {
-        updatedPatch.push(patchStep);
-        continue;
-      }
-
-      // Otherwise, keep the patch only if the target's parent exists
+      // Keep the patch only if the target's parent exists. If it doesn't (or is null), someone else deleted what's being changed (or added to)
       let oneUpPath = patchStep.path.split('/').slice(0, -1).join('/');
-      if (jsonPointer.get(toPatch, oneUpPath) !== undefined) {
+      if (jsonPointer.get(toPatch, oneUpPath) != null) {
         updatedPatch.push(patchStep);
         continue;
       } else {
@@ -594,11 +589,12 @@ const _fromRFC6902 = function (input: JsonValue): JsonValue {
       }
     }
     if (firstLetterOfFirstKey === undefined) {
-      // No non-"&" keys found - we are unnecessarily specifying order
-      return {};
+      // No non-"&" keys found - only arrays have an order, and nothing is left in this one
+      return [];
     } else if (firstLetterOfFirstKey === '%' || firstLetterOfFirstKey === '@') {
       let outputArray: (string | number)[] = [];
-      let orderObject = input['&order'];
+      // It's missing if a patch removed everything it knew about, but someone else had added more
+      let orderObject = input['&order'] ?? {};
       for (const key of keys) {
         let first = key.substring(0, 1);
         if (first === '&') {
@@ -639,7 +635,8 @@ const _fromRFC6902 = function (input: JsonValue): JsonValue {
       return sortedOutputArray;
     } else if (firstLetterOfFirstKey === '$' || firstLetterOfFirstKey === '#') {
       let outputArray: JsonValue[] = [];
-      let orderObject = input['&order'];
+      // It's missing if a patch removed everything it knew about, but someone else had added more
+      let orderObject = input['&order'] ?? {};
       for (let key of keys) {
         let first = key.substring(0, 1);
         if (first === '&') {

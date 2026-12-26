@@ -1,12 +1,14 @@
 import { openDB, type IDBPDatabase } from 'idb';
 import SharedLib, { type TopLevelClient } from 'shared-lib';
 import { LsMigrationError, LsSchemaVersionError } from './state-errors';
+import type { Changes } from './state-changes';
 
 const CURRENT_LS_SCHEMA_VERSION = '7';
 const SCHEMA_VERSION = 'SCHEMA_VERSION';
 const LOCAL_DB_STATE = 'LOCAL_DB_STATE';
 const ANCESTOR_DB_STATE = 'ANCESTOR_DB_STATE';
 const APPLICATION_STATE = 'APPLICATION_STATE';
+const PROLLY_SLOT = 'PROLLY_SLOT';
 
 const TLSchemas = SharedLib.schemaValidation.TLSchemas;
 
@@ -23,7 +25,12 @@ export interface DbState {
 
 export interface StateStorage {
   initialize(): Promise<void>;
-  saveDbState(localState: TopLevelClient, ancestorState: TopLevelClient): void;
+  // `changes` is what's different from the last time this was called. Leave it out if that's unknown.
+  saveDbState(
+    localState: TopLevelClient,
+    ancestorState: TopLevelClient,
+    changes?: Changes
+  ): void;
   getDbState(): Promise<DbState | undefined>;
   saveApplicationState(
     online: boolean,
@@ -37,7 +44,7 @@ export interface StateStorage {
   flush(): Promise<void>;
 }
 
-function migrateAndValidate(state: TopLevelClient): void {
+export function migrateAndValidate(state: TopLevelClient): void {
   SharedLib.schemaMigration.updateSchema(null, state, 'client');
   SharedLib.schemaValidation.validateSchema(state, TLSchemas.CLIENT);
 }
@@ -212,6 +219,12 @@ export class IndexedDBStorage implements StateStorage {
   private pendingFlush: Promise<void> = Promise.resolve();
 
   async initialize(): Promise<void> {
+    await this.open();
+    await this._migrateFromProllyTree();
+    await this._migrateFromLocalStorage();
+  }
+
+  async open(): Promise<void> {
     this.db = await openDB(IDB_NAME, IDB_VERSION, {
       upgrade(db) {
         if (!db.objectStoreNames.contains('meta')) {
@@ -225,8 +238,47 @@ export class IndexedDBStorage implements StateStorage {
         }
       },
     });
-    await this._migrateFromLocalStorage();
   }
+
+  // The user may have turned the prolly tree storage off again
+  private async _migrateFromProllyTree(): Promise<void> {
+    if (!(await this.getMeta(PROLLY_SLOT))) return;
+    const { ProllyTreeStorage } = await import('./prolly-tree-storage');
+    const state = await ProllyTreeStorage.loadFrom(this);
+    if (state) {
+      await this._write(state.local, state.ancestor);
+    }
+    await this.db!.delete('meta', PROLLY_SLOT);
+  }
+
+  // =============== | FOR USE BY THE PROLLY TREE STORAGE | ===================
+
+  async getMeta(key: string): Promise<unknown> {
+    return await this.db!.get('meta', key);
+  }
+
+  async setMeta(key: string, value: unknown): Promise<void> {
+    await this.db!.put('meta', value, key);
+  }
+
+  async loadClassicState(): Promise<DbState | undefined> {
+    await this._migrateFromLocalStorage();
+    return await this.getDbState();
+  }
+
+  async clearClassicState(): Promise<void> {
+    await this.db!.clear('state');
+  }
+
+  async clearAll(): Promise<void> {
+    await Promise.all([
+      this.db!.clear('meta'),
+      this.db!.clear('state'),
+      this.db!.clear('appState'),
+    ]);
+  }
+
+  // ==========================================================================
 
   private async _migrateFromLocalStorage(): Promise<void> {
     const existing = await this.getDbState();
@@ -313,12 +365,23 @@ export class IndexedDBStorage implements StateStorage {
   }
 
   private async _flush(): Promise<void> {
-    if (!this.db || !this.pendingLocal || !this.pendingAncestor) return;
+    if (!this.pendingLocal || !this.pendingAncestor) return;
     const local = this.pendingLocal;
     const ancestor = this.pendingAncestor;
     this.pendingLocal = undefined;
     this.pendingAncestor = undefined;
     try {
+      await this._write(local, ancestor);
+    } catch (e) {
+      console.error('[IDB] Write failed:', e);
+    }
+  }
+
+  private async _write(
+    local: TopLevelClient,
+    ancestor: TopLevelClient
+  ): Promise<void> {
+    if (!this.db) return;
       SharedLib.schemaValidation.validateSchema(local, TLSchemas.CLIENT);
       SharedLib.schemaValidation.validateSchema(ancestor, TLSchemas.CLIENT);
       const tx = this.db.transaction(['meta', 'state'], 'readwrite');
@@ -326,9 +389,6 @@ export class IndexedDBStorage implements StateStorage {
       tx.objectStore('state').put(local, LOCAL_DB_STATE);
       tx.objectStore('state').put(ancestor, ANCESTOR_DB_STATE);
       await tx.done;
-    } catch (e) {
-      console.error('[IDB] Write failed:', e);
-    }
   }
 
   async getDbState(): Promise<DbState | undefined> {
@@ -385,11 +445,7 @@ export class IndexedDBStorage implements StateStorage {
     this.pendingAncestor = undefined;
     this._cancelScheduledSave();
     if (!this.db) return;
-    Promise.all([
-      this.db.clear('meta'),
-      this.db.clear('state'),
-      this.db.clear('appState'),
-    ]).catch((e) => console.error('[IDB] clear failed:', e));
+    this.clearAll().catch((e) => console.error('[IDB] clear failed:', e));
   }
 }
 

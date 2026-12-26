@@ -231,8 +231,9 @@ export class SoftballServer {
     });
 
     // Now app server stuff
+    // These are also limited by nginx in prod (see client_max_body_size)
+    app.use('/server/sync', bodyParser.json({ limit: '32mb' })); // Clients send less at a time, unless one item is huge
     app.use(
-      // This is also limited by nginx in prod
       bodyParser.json({
         limit: '10mb',
         type: ['json', 'application/json', 'application/csp-report'],
