@@ -167,6 +167,31 @@ describe('Sync', () => {
     expectInSync();
   });
 
+  it('sends an edit of unknown size', async () => {
+    await client.sync();
+    client.addTeam('Small');
+    client.getLocalState().players[0].name = 'Imported';
+    client._onEdit();
+    await client.sync();
+    expect(server.state.players[0].name).toEqual('Imported');
+    expectInSync();
+  });
+
+  it('sends unsynced edits that another tab saved', async () => {
+    await client.sync();
+    const saved = {
+      local: clone(client.getLocalState()),
+      ancestor: clone(client.getAncestorState()),
+    };
+    saved.local.players[0].name = 'From another tab';
+    client.storage.getDbState = async () => saved;
+    await client.loadLocalState();
+    client.addTeam('Small');
+    await client.sync();
+    expect(server.state.players[0].name).toEqual('From another tab');
+    expectInSync();
+  });
+
   it('sends everything after an edit of unknown size, even one made during a sync', async () => {
     await client.sync();
     client.addTeam('Small');
@@ -223,6 +248,24 @@ describe('Sync', () => {
       }
       expectInSync();
       expect(server.state).toEqual(clone(client.getLocalState()));
+    });
+
+    it('leaves what still has to be updated on the server as it was', async () => {
+      const { id } = addLargeTeam('Large');
+      await client.sync();
+      const before = server.requests.length;
+      for (const game of client.getTeam(id).games) {
+        client.setGameLineup(game.id, [client.getLocalState().players[0].id]);
+        client.updatePlateAppearanceResult(game.plateAppearances[0], '3B');
+      }
+      server.duringRequest = () => {
+        const team = server.state.teams.find((t) => t.id === id);
+        expect(team.games).toHaveLength(30);
+      };
+      client.maxUploadSize = 1000;
+      expect(await client.sync()).toEqual(200);
+      expect(server.requests.length).toBeGreaterThan(before + 2);
+      expectInSync();
     });
 
     it('continues where it was interrupted', async () => {

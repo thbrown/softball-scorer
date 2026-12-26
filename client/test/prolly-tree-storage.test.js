@@ -250,12 +250,15 @@ describe('Prolly tree storage', () => {
     });
     await otherTab.flush();
 
-    // Saving something else first shouldn't hide it
+    // Saving something else first shouldn't hide it, and what isn't saved yet has to be in there too
     state.addTeam('Mine');
     await state.storage.flush();
+    state.addTeam('Mine, not saved yet');
     const { local } = await state.storage.getDbState();
     expect(local.players[0].name).toEqual('From the other tab');
-    expect(local.teams.map((t) => t.name)).toContain('Mine');
+    expect(local.teams.map((t) => t.name)).toEqual(
+      expect.arrayContaining(['Mine', 'Mine, not saved yet'])
+    );
     expect(await state.storage.getDbState()).toBeUndefined();
   });
 
@@ -271,6 +274,38 @@ describe('Prolly tree storage', () => {
     };
     const { local } = await otherTab.getDbState();
     expect(local.teams.map((t) => t.name)).toContain('Newer');
+  });
+
+  it('never combines a local state and ancestor from different saves', async () => {
+    const otherTab = new ProllyTreeStorage();
+    await otherTab.initialize();
+    const diff = otherTab.store.diff.bind(otherTab.store);
+    otherTab.store.diff = async (...args) => {
+      otherTab.store.diff = diff;
+      // The local state has been read, the ancestor hasn't
+      const { id } = state.addTeam('Newer');
+      state.setAncestorState(clone(state.getLocalState()));
+      const changes = [['teams', id]];
+      state.storage.saveDbState(
+        state.getLocalState(),
+        state.getAncestorState(),
+        { local: changes, ancestor: changes }
+      );
+      await state.storage.flush();
+      return await diff(...args);
+    };
+    const saved = await otherTab.getDbState();
+    expect(saved.local).toEqual(clone(state.getLocalState()));
+    expect(saved.ancestor).toEqual(clone(state.getAncestorState()));
+  });
+
+  it('ignores saves until it is initialized, since they would replace what is stored', async () => {
+    const opening = new ProllyTreeStorage();
+    const empty = { ...clone(state.getLocalState()), teams: [], players: [] };
+    opening.saveDbState(empty, empty);
+    await opening.initialize();
+    const { local } = await opening.getDbState();
+    expect(local).toEqual(clone(state.getLocalState()));
   });
 
   it('does not leave old data behind', async () => {
@@ -298,9 +333,8 @@ describe('Prolly tree storage', () => {
     await state.storage.flush();
     expect(await loadFresh()).toEqual(before);
 
-    // And it's saved after all if we do get another chance
+    // And it's saved after all if we do get another chance, even without another edit
     store.put = put;
-    state.addTeam('Only one');
     await expectSaved();
   });
 
@@ -368,6 +402,13 @@ describe('Prolly tree storage', () => {
     expect(await loadFresh(IndexedDBStorage)).toEqual({ local, ancestor });
     expect(await loadFresh(IndexedDBStorage)).toEqual({ local, ancestor });
     expect(await loadFresh(ProllyTreeStorage)).toEqual({ local, ancestor });
+  });
+
+  it('does not save an edit after all once it is cleared', async () => {
+    state.addTeam('Not being saved yet');
+    state.storage.clearStorage();
+    await state.storage.flush();
+    expect(await loadFresh()).toBeUndefined();
   });
 
   it('forgets everything when cleared', async () => {
