@@ -38,7 +38,7 @@
     "lz-string": "^1.5.0",
     "postcss": "^8.5.10",
     "postcss-import": "^16.1.1",
-    "prolly-tree-store": "2.0.0-rc.2",
+    "prolly-tree-store": "2.0.0-rc.3",
     "react": "18.2.0",
     "react-dom": "18.2.0",
     "react-draggable": "^4.4.3",

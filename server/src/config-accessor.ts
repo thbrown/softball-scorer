@@ -34,6 +34,9 @@ export interface Config {
     database: string;
     mode?: 'FileSystem' | 'GcpBuckets';
     bucketNames?: any;
+    // How accounts are stored. 'ProllyTree' needs bucketNames.accounts, and existing accounts have to be converted first (see
+    // server/scripts/accounts.ts).
+    accountFormat?: 'Json' | 'ProllyTree';
   };
   cache: {
     host: null | string;
@@ -106,6 +109,24 @@ export const getConfig = function (): Config {
   return _config as Config;
 };
 
+/** Makes a database store accounts in the configured format */
+const useAccountFormat = async (database: any, location?: string) => {
+  if (getConfig()?.database?.accountFormat !== 'ProllyTree') {
+    return database;
+  }
+  if (!location) {
+    throw new Error('Missing database.bucketNames.accounts in config');
+  }
+  // Only loaded when it's used
+  const { default: AccountStorage, withAccountStorage } =
+    await import('./account-storage');
+  const { openAdapter } = await import('./account-locations');
+  return withAccountStorage(
+    database,
+    new AccountStorage(openAdapter(location))
+  );
+};
+
 /**
  * Accessor utility for config values. This is responsible for setting defaults and handling nested json extraction.
  */
@@ -115,9 +136,12 @@ export const getDatabaseService = async function () {
   }
   const mode = getConfig()?.database?.mode;
   if (mode === 'FileSystem') {
-    return new DatabaseCallsFileSystem('./database');
+    return await useAccountFormat(
+      new DatabaseCallsFileSystem('./database'),
+      './database/accounts'
+    );
   } else if (mode === 'GcpBuckets') {
-    const { data, emailLookup, tokenLookup, publicIdLookup } =
+    const { data, emailLookup, tokenLookup, publicIdLookup, accounts } =
       getConfig().database.bucketNames;
     database = new DatabaseCallsGcpBuckets(
       data,
@@ -126,6 +150,7 @@ export const getDatabaseService = async function () {
       publicIdLookup
     );
     await database.init();
+    await useAccountFormat(database, accounts && `gs://${accounts}`);
   } else {
     logger.warn(
       '',
@@ -251,7 +276,8 @@ export const getOptParams = function () {
 };
 
 export const getAppServerPort = function () {
-  if (process.env.APP_PORT_OVERRIDE) return parseInt(process.env.APP_PORT_OVERRIDE, 10);
+  if (process.env.APP_PORT_OVERRIDE)
+    return parseInt(process.env.APP_PORT_OVERRIDE, 10);
   return (getConfig().app && getConfig().app.port) || 8888;
 };
 
