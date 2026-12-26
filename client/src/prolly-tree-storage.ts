@@ -306,14 +306,21 @@ export class ProllyTreeStorage implements StateStorage {
         return await this.getDbState();
       }
       await letPageRespond();
-      const ancestor = structuredClone(local);
-      await letPageRespond();
-      const state = {
-        local: await this.toState(local),
-        ancestor: await this.toState(
-          jsonpatch.applyPatch(ancestor, differences).newDocument
-        ),
-      };
+      let state: DbState;
+      if (differences.length === 0) {
+        // Everything is synced. Copying the result is much faster than converting and validating the same thing twice.
+        const converted = await this.toState(local);
+        state = { local: converted, ancestor: toPlainJson(converted) };
+      } else {
+        const ancestor = structuredClone(local);
+        await letPageRespond();
+        state = {
+          local: await this.toState(local),
+          ancestor: await this.toState(
+            jsonpatch.applyPatch(ancestor, differences).newDocument
+          ),
+        };
+      }
       this.knownVersion = version;
       return state;
     } catch (e) {
