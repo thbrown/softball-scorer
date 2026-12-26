@@ -14,10 +14,7 @@ export interface Changes {
 }
 
 // The lists that are worth looking inside of. A change to anything deeper is a change to the whole item.
-const LISTS: Record<string, string[]> = {
-  '': ['teams', 'players', 'optimizations'],
-  teams: ['games'],
-};
+const { LISTS } = SharedLib.storedFormat;
 
 /**
  * Finds out what a patch made by objectMerge.diff changes. Returns undefined if that might be everything.

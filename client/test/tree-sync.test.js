@@ -1,0 +1,341 @@
+import 'fake-indexeddb/auto';
+import { IDBFactory } from 'fake-indexeddb';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import { it, describe, expect, beforeEach, afterEach, vi } from 'vitest';
+import SharedLib from 'shared-lib';
+import { GlobalState } from 'state';
+import { ProllyTreeStorage } from '../src/prolly-tree-storage';
+import AccountStorage, {
+  withAccountStorage,
+} from '../../server/src/account-storage';
+import DatabaseCallsFileSystem from '../../server/src/database-calls-file-system';
+import FileStorageAdapter from '../../server/src/file-storage-adapter';
+import mockData from './mock.json';
+
+// It would load the server's config
+vi.mock('../../server/src/logger', () => ({
+  default: { log() {}, warn() {}, error() {} },
+}));
+
+const clone = (v) => JSON.parse(JSON.stringify(v));
+
+/** These use the real server code, except for what's between it and the network */
+describe('Syncing by root hash', () => {
+  let directory, server, accountId, requests, onRequest, onResponse;
+
+  const send = async (client, url, json) => {
+    if (url !== 'server/sync/tree') throw new Error(`Not allowed: ${url}`);
+    const body = JSON.parse(json);
+    requests.push(body);
+    await onRequest(client, body);
+    try {
+      const result = clone(
+        await server.treeSync.sync(accountId, client.deviceId, body)
+      );
+      await onResponse(client, result);
+      return { status: 200, body: result };
+    } catch (e) {
+      if (!e.statusCode) throw e;
+      return { status: e.statusCode };
+    }
+  };
+
+  const openApp = async (deviceId, indexedDB = new IDBFactory()) => {
+    globalThis.indexedDB = indexedDB;
+    const client = new GlobalState(
+      undefined,
+      undefined,
+      new ProllyTreeStorage()
+    );
+    client.scheduleSync = () => {};
+    client.deviceId = deviceId;
+    client.requestAuth = (_method, url, json) => send(client, url, json);
+    await client.initialize();
+    await client.storage.store.adapter.listBlobs(''); // It's opened when it's first used
+    return client;
+  };
+
+  const getServerState = async () => await server.getClientState(accountId);
+  const expectInSync = async (client) => {
+    const state = await getServerState();
+    expect(clone(client.getLocalState())).toEqual(state);
+    expect(clone(client.getAncestorState())).toEqual(state);
+  };
+  const downloads = () => requests.filter((r) => r.ancestorHash === null);
+
+  beforeEach(async () => {
+    requests = [];
+    onRequest = onResponse = () => {};
+    localStorage.clear();
+    directory = fs.mkdtempSync(path.join(os.tmpdir(), 'client-tree-sync-'));
+    server = withAccountStorage(
+      new DatabaseCallsFileSystem(path.join(directory, 'database')),
+      new AccountStorage(new FileStorageAdapter(path.join(directory, 'tree')))
+    );
+    const account = await server.signup('a@b.c', 'hash', 'token');
+    accountId = account.accountId;
+    const state = clone(mockData);
+    SharedLib.schemaMigration.updateSchema(null, state, 'client');
+    await server.setState(accountId, {
+      ...state,
+      account,
+      metadata: { ...state.metadata, scope: 'full' },
+    });
+  });
+
+  afterEach(() => fs.rmSync(directory, { recursive: true }));
+
+  it('downloads everything once, and only changes after that', async () => {
+    const indexedDB = new IDBFactory();
+    let phone = await openApp('phone', indexedDB);
+    const laptop = await openApp('laptop');
+    for (const client of [phone, laptop]) {
+      expect(await client.sync()).toEqual(200);
+      await expectInSync(client);
+    }
+    expect(downloads()).toHaveLength(2);
+
+    phone.addTeam('From the phone');
+    expect(await phone.sync()).toEqual(200);
+    expect(await laptop.sync()).toEqual(200);
+    await expectInSync(phone);
+    await expectInSync(laptop);
+
+    // Also after closing the app and editing offline
+    phone.addPlayer('Offline', 'F');
+    await phone.storage.flush();
+    phone = await openApp('phone', indexedDB);
+    laptop.addPlayer('Meanwhile', 'M');
+    await laptop.sync();
+    expect(await phone.sync()).toEqual(200);
+    await expectInSync(phone);
+    const names = phone.getLocalState().players.map((p) => p.name);
+    expect(names).toEqual(expect.arrayContaining(['Offline', 'Meanwhile']));
+    expect(downloads()).toHaveLength(2);
+  });
+
+  it('syncs a random mix of edits on several devices, during syncs, and with a bad connection', async () => {
+    let seed = 3;
+    const random = (n) => (seed = (seed * 48271) % 2147483647) % n;
+    const pick = (list) => list[random(list.length || 1)];
+    const edit = (client) => {
+      const { teams, players } = client.getLocalState();
+      const team = pick(teams);
+      const game = team && pick(team.games);
+      const pa = game && pick(game.plateAppearances);
+      const edits = [
+        () => client.addTeam(`T${seed}`),
+        () => team && client.addGame(team.id, `G${seed}`),
+        () => game && client.removeGame(game.id),
+        () => random(5) === 0 && team && client.removeTeam(team.id),
+        () => game && client.addPlateAppearance(pick(players).id, game.id),
+        () => pa && client.updatePlateAppearanceResult(pa, '2B'),
+        () => pa && client.removePlateAppearance(pa.id),
+        () => client.addPlayer(`P${seed}`, 'F'),
+        () => game && client.setGameLineup(game.id, [pick(players).id]),
+        () =>
+          team && client.replaceTeam(team.id, { ...team, name: `N${seed}` }),
+      ];
+      pick(edits)();
+    };
+
+    const clients = [
+      await openApp('a'),
+      await openApp('b'),
+      await openApp('c'),
+    ];
+    for (const client of clients) await client.sync();
+    const failed = [];
+    onRequest = (client) => {
+      if (random(3) === 0) edit(client);
+      if (random(12) === 0) throw new Error('-1');
+    };
+    onResponse = (client) => {
+      if (random(3) === 0) edit(client);
+      if (random(12) === 0) throw new Error('-1');
+    };
+    for (let i = 0; i < 150; i++) {
+      const client = pick(clients);
+      client.maxUploadSize = random(4) === 0 ? 300 : 4 * 1024 * 1024;
+      for (let n = random(4); n > 0; n--) edit(client);
+      const status = await client.sync();
+      if (status !== 200) failed.push(status);
+    }
+    expect(failed.length).toBeGreaterThan(5);
+    expect(failed.every((status) => status === -1)).toEqual(true);
+
+    onRequest = onResponse = () => {};
+    for (const client of [...clients, ...clients]) {
+      expect(await client.sync()).toEqual(200);
+    }
+    for (const client of clients) await expectInSync(client);
+    expect(downloads()).toHaveLength(clients.length);
+  }, 60000);
+
+  it('goes back to what the server has if it did not accept an edit', async () => {
+    const client = await openApp('a');
+    await client.sync();
+    const [{ id }] = client.getLocalState().teams;
+    client._edit(() => {
+      const team = client.getLocalState().teams[0];
+      team.name = 'Allowed';
+      team.publicIdEnabled = true; // Only the server can do this
+    });
+    expect(await client.sync()).toEqual(200);
+    await expectInSync(client);
+    expect(client.getTeam(id).name).toEqual('Allowed');
+    expect(client.getTeam(id).publicIdEnabled).not.toEqual(true);
+    expect(downloads()).toHaveLength(1);
+  });
+
+  it('downloads everything again if something went wrong', async () => {
+    const other = await openApp('b');
+    await other.sync();
+    const client = await openApp('a');
+    await client.sync();
+    other.addTeam('Other');
+    await other.sync();
+    requests = [];
+    client.addTeam('Unsynced');
+    let isBroken = true;
+    onResponse = (_client, response) => {
+      if (isBroken) response.hash = 'wrong';
+      isBroken = false;
+    };
+    expect(await client.sync()).toEqual(200);
+    await expectInSync(client);
+    expect((await getServerState()).teams.map((t) => t.name)).toContain(
+      'Unsynced'
+    );
+    expect(downloads()).toHaveLength(1);
+  });
+
+  it('downloads everything again if a correction does not help either', async () => {
+    const client = await openApp('a');
+    await client.sync();
+    client._edit(() => {
+      const team = client.getLocalState().teams[0];
+      team.name = 'Allowed';
+      team.publicIdEnabled = true; // Only the server can do this
+    });
+    onResponse = (_client, response) => {
+      if (requests.at(-1).page) response.patch = [];
+    };
+    expect(await client.sync()).toEqual(200);
+    await expectInSync(client);
+    expect(downloads()).toHaveLength(2);
+  });
+
+  it('tries again later if another tab synced in the middle of a download', async () => {
+    const [client, other] = [await openApp('a'), await openApp('b')];
+    await other.sync();
+    const { sync } = server.treeSync;
+    server.treeSync.sync = async (id, deviceId, body) => {
+      if (body.page)
+        throw Object.assign(new Error('Gone'), { statusCode: 409 });
+      return {
+        ...(await sync.call(server.treeSync, id, deviceId, body)),
+        next: 'x',
+      };
+    };
+    let isScheduled = false;
+    client.scheduleSync = () => (isScheduled = true);
+    expect(await client.sync()).toEqual(503);
+    expect(isScheduled).toEqual(true);
+    server.treeSync.sync = sync;
+    expect(await client.sync()).toEqual(200);
+    await expectInSync(client);
+  });
+
+  it('does not mistake what another tab saved for its own', async () => {
+    const indexedDB = new IDBFactory();
+    const tab = await openApp('a', indexedDB);
+    await tab.sync();
+    const otherTab = await openApp('a', indexedDB);
+    const { storage } = tab;
+    const hash = await storage.getAncestorHash(tab.getAncestorState());
+    expect(hash).toBeTruthy();
+    expect(
+      await storage.getAncestorHash(clone(tab.getAncestorState()))
+    ).toEqual(null);
+
+    otherTab.addTeam('Other');
+    await otherTab.sync();
+    expect(await storage.getAncestorHash(tab.getAncestorState())).toEqual(null);
+    tab.addTeam('Mine');
+    expect(await tab.sync()).toEqual(200);
+    await expectInSync(tab);
+    expect(tab.getAllTeams().map((t) => t.name)).toEqual(
+      expect.arrayContaining(['Other', 'Mine'])
+    );
+  });
+
+  it.each([
+    ['the server does not support it', () => ({ status: 404 })],
+    [
+      'it keeps failing',
+      async (...args) => {
+        const response = await send(...args);
+        if (response.body) response.body.hash = 'wrong';
+        return response;
+      },
+    ],
+  ])('syncs the regular way if %s', async (_name, sendTree) => {
+    const client = await openApp('a');
+    const urls = [];
+    client.requestAuth = async (_method, url, json) => {
+      urls.push(url);
+      if (url !== 'server/sync') return await sendTree(client, url, json);
+      const { patch } = JSON.parse(json);
+      await server.patchState(patch, accountId);
+      const base = await getServerState();
+      return {
+        status: 200,
+        body: { base, checksum: SharedLib.commonUtils.getHash(base) },
+      };
+    };
+    client.addTeam('Mine');
+    expect(await client.sync()).toEqual(200);
+    await expectInSync(client);
+    expect(urls.length).toBeLessThan(5);
+
+    client.addTeam('Mine too');
+    urls.length = 0;
+    expect(await client.sync()).toEqual(200);
+    await expectInSync(client);
+    expect(urls).toEqual(['server/sync']);
+  });
+
+  it('still works after an update of the app upgrades what is stored', async () => {
+    const indexedDB = new IDBFactory();
+    let client = await openApp('a', indexedDB);
+    await client.sync();
+    client.addTeam('Unsynced');
+    await client.storage.flush();
+    // Make it look like something older
+    const { store } = client.storage;
+    const slot = await client.storage.getSlot();
+    for (const name of ['local', 'ancestor']) {
+      await store.patch(
+        `state/${slot}-${name}`,
+        '[{"op":"replace","path":"/_metadata/_version","value":5}]'
+      );
+    }
+
+    client = await openApp('a', indexedDB);
+    expect(client.getLocalState().metadata.version).toEqual(
+      SharedLib.schemaMigration.CURRENT_VERSION
+    );
+    const saved = await store.get(
+      `state/${await client.storage.getSlot()}-ancestor`
+    );
+    expect(saved._metadata._version).toEqual(
+      SharedLib.schemaMigration.CURRENT_VERSION
+    );
+    expect(await client.sync()).toEqual(200);
+    await expectInSync(client);
+    expect(client.getAllTeams().map((t) => t.name)).toContain('Unsynced');
+  });
+});

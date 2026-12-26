@@ -214,7 +214,8 @@ describe('Prolly tree storage', () => {
       const team = server.teams.find((t) => t.games.length > 0);
       team.games.shift();
     };
-    vi.spyOn(network, 'request').mockImplementation(async (_m, _u, json) => {
+    vi.spyOn(network, 'request').mockImplementation(async (_m, url, json) => {
+      if (url !== 'server/sync') return { status: 404 };
       const body = JSON.parse(json);
       const ancestor = patch(clone(server), clone(body.patch), true);
       duringRequest();
@@ -280,15 +281,23 @@ describe('Prolly tree storage', () => {
     expect(local.teams.map((t) => t.name)).toContain('Newer');
   });
 
-  it('loads a synced state as two separate copies', async () => {
-    state.setAncestorState(clone(state.getLocalState()));
+  it('loads two states that share what is the same in both', async () => {
+    state.setAncestorState(state.getLocalState());
     state.storage.saveDbState(state.getLocalState(), state.getAncestorState());
     await state.storage.flush();
+    const synced = await loadFresh();
+    expect(synced.ancestor).toBe(synced.local);
+
+    const [team, otherTeam] = state.getLocalState().teams;
+    state.replaceTeam(team.id, { ...team, name: 'Edited' });
+    await state.storage.flush();
     const { local, ancestor } = await loadFresh();
-    expect(ancestor).toEqual(local);
-    // An edit changes the local state in place, and has to stay different from the ancestor to be synced
-    local.teams[0].games[0].opponent = 'Edited';
-    expect(ancestor.teams[0].games[0].opponent).not.toEqual('Edited');
+    expect(local.teams[0].name).toEqual('Edited');
+    expect(ancestor.teams[0].name).toEqual(team.name);
+    expect(ancestor.teams[0].games).toBe(local.teams[0].games);
+    expect(ancestor.teams.find((t) => t.id === otherTeam.id)).toBe(
+      local.teams.find((t) => t.id === otherTeam.id)
+    );
   });
 
   it('never combines a local state and ancestor from different saves', async () => {

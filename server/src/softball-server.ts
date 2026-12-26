@@ -747,6 +747,32 @@ export class SoftballServer {
     );
 
     /**
+     * Does the same as /server/sync, but without loading the whole account. This is only for clients that store the account in a prolly
+     * tree, and only available if we do too. Otherwise clients use /server/sync.
+     */
+    app.post(
+      '/server/sync/tree',
+      wrapForErrorProcessing(async (req, res) => {
+        if (!req.isAuthenticated()) {
+          res.status(403).send();
+          return;
+        }
+        const { treeSync } = this.databaseCalls;
+        if (!treeSync) {
+          res.status(404).send();
+          return;
+        }
+        const deviceId = crypto
+          .createHash('sha256')
+          .update(req.sessionID)
+          .digest('hex')
+          .slice(0, 16);
+        const accountId = extractSessionInfo(req, 'accountId');
+        res.status(200).send(await treeSync.sync(accountId, deviceId, req.body));
+      })
+    );
+
+    /**
      * This gets called by softball-sim instance whenever a new optimization result is available.
      * It's not meant to be called by the app.
      */

@@ -10,6 +10,7 @@ import {
 } from './state-storage';
 import {
   getChangedParts,
+  getChangesFromPatch,
   simplifyChanges,
   type Change,
   type Changes,
@@ -17,18 +18,29 @@ import {
 import { LsMigrationError } from './state-errors';
 
 const { _toRFC6902 } = SharedLib.objectMerge;
-const { toStored, fromStored, listToStored } = SharedLib.storedFormat;
+const { applyStoredPatch, toStored, fromStored, listToStored } =
+  SharedLib.storedFormat;
 const TLSchemas = SharedLib.schemaValidation.TLSchemas;
 
 const DATABASE = 'softball-scorer-prolly-db';
 const CHUNK_SIZE = 8 * 1024;
 // Saving is cheap here, this is just so that typing or a burst of taps doesn't save each time
 const SAVE_DELAY_MS = 150;
+// With more than this (e.g. after uploading an import), saving everything is faster. That takes about 1 second for 10 MB.
+const MAX_CHANGES = 100;
+const MAX_CHANGES_SIZE = 500 * 1024;
 
 type Slot = 'a' | 'b';
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Json = any;
 
+const isLarge = (state: TopLevelClient, allChanges: Change[]) => {
+  const changes = simplifyChanges(allChanges);
+  return (
+    changes.length > MAX_CHANGES ||
+    JSON.stringify(getChangedParts(state, changes)).length > MAX_CHANGES_SIZE
+  );
+};
 const escapeKey = (key: string) => key.replace(/~/g, '~0').replace(/\//g, '~1');
 const letPageRespond = () => SharedLib.commonUtils.sleep(0);
 const toPlainJson = (value: Json): Json => JSON.parse(JSON.stringify(value));
@@ -57,6 +69,8 @@ export class ProllyTreeStorage implements StateStorage {
   private lastFlush: Promise<void> = Promise.resolve();
   // Identifies what's in storage as of our last load or save
   private knownVersion?: string;
+  // The ancestor that we loaded or saved then
+  private knownAncestor?: TopLevelClient;
 
   constructor(classic = new IndexedDBStorage()) {
     this.classic = classic;
@@ -154,6 +168,15 @@ export class ProllyTreeStorage implements StateStorage {
         try {
           const isUpToDate =
             (await this.getVersion(slot)) === this.knownVersion;
+          // Not if another tab saved something, because that would be lost
+          if (
+            isUpToDate &&
+            (isLarge(state.local, changes.local) ||
+              isLarge(state.ancestor, changes.ancestor))
+          ) {
+            await this.replaceEverything(state);
+            return;
+          }
           await this.saveChanges(slot, 'local', state.local, changes.local);
           await this.saveChanges(
             slot,
@@ -165,6 +188,7 @@ export class ProllyTreeStorage implements StateStorage {
           this.knownVersion = isUpToDate
             ? await this.getVersion(slot)
             : undefined;
+          this.knownAncestor = state.ancestor;
           return;
         } catch (e) {
           // e.g. another tab deleted what we're changing
@@ -174,6 +198,7 @@ export class ProllyTreeStorage implements StateStorage {
       await this.replaceEverything(state);
     } catch (e) {
       console.error('[PROLLY] Write failed:', e);
+      this.knownAncestor = undefined;
       // Whatever we save next has to include this
       this.pending ??= state;
       this.pendingChanges = undefined;
@@ -190,6 +215,7 @@ export class ProllyTreeStorage implements StateStorage {
       );
     }
     this.knownVersion = await this.getVersion(slot);
+    this.knownAncestor = state.ancestor;
     await this.classic.setMeta('PROLLY_SLOT', slot);
   }
 
@@ -300,9 +326,9 @@ export class ProllyTreeStorage implements StateStorage {
     if (version === this.knownVersion) return undefined;
 
     try {
-      // They're nearly the same, so only read one of them and apply the differences to a copy
+      // They're nearly the same, so only read one of them and apply the differences to that
       const local = await this.store.get(this.key(slot, 'local'));
-      const differences = JSON.parse(
+      const differences: Operation[] = JSON.parse(
         await this.store.diff(
           this.key(slot, 'local'),
           this.key(slot, 'ancestor')
@@ -313,22 +339,14 @@ export class ProllyTreeStorage implements StateStorage {
         return await this.getDbState();
       }
       await letPageRespond();
-      let state: DbState;
-      if (differences.length === 0) {
-        // Everything is synced. Copying the result is much faster than converting and validating the same thing twice.
-        const converted = await this.toState(local);
-        state = { local: converted, ancestor: toPlainJson(converted) };
+      const state = await this.toState(local, differences);
+      if ((local as Json)._metadata._version === state.local.metadata.version) {
+        this.knownVersion = version;
+        this.knownAncestor = state.ancestor;
       } else {
-        const ancestor = structuredClone(local);
-        await letPageRespond();
-        state = {
-          local: await this.toState(local),
-          ancestor: await this.toState(
-            jsonpatch.applyPatch(ancestor, differences).newDocument
-          ),
-        };
+        // It was upgraded, which can change anything
+        await this.replaceEverything(state);
       }
-      this.knownVersion = version;
       return state;
     } catch (e) {
       if ((await this.getVersion(slot)) !== version) {
@@ -340,12 +358,44 @@ export class ProllyTreeStorage implements StateStorage {
     }
   }
 
-  private async toState(stored: Json): Promise<TopLevelClient> {
-    const state = fromStored(stored);
+  /** The result's two states share what they have in common. Finding out what's different (e.g. to sync) is fast that way. */
+  private async toState(
+    storedLocal: Json,
+    differences: Operation[]
+  ): Promise<DbState> {
+    const local: TopLevelClient = fromStored(storedLocal);
     await letPageRespond();
-    migrateAndValidate(state);
+    if (local.metadata.version !== SharedLib.schemaMigration.CURRENT_VERSION) {
+      const ancestor = await applyStoredPatch(local, differences);
+      const state = { local, ancestor: toPlainJson(ancestor) };
+      migrateAndValidate(state.local);
+      migrateAndValidate(state.ancestor);
+      return state;
+    }
+
+    SharedLib.schemaValidation.validateSchema(local, TLSchemas.CLIENT);
     await letPageRespond();
-    return state;
+    const ancestor = await applyStoredPatch(local, differences);
+    if (ancestor !== local) {
+      const changes = getChangesFromPatch(differences);
+      SharedLib.schemaValidation.validateSchema(
+        changes ? getChangedParts(ancestor, changes) : ancestor,
+        TLSchemas.CLIENT
+      );
+    }
+    return { local, ancestor };
+  }
+
+  async getAncestorHash(ancestor: TopLevelClient): Promise<string | null> {
+    if (!this.isOpen) return null;
+    await this.flush();
+    const slot = await this.getSlot();
+    if (!slot || !this.knownVersion || this.knownAncestor !== ancestor) {
+      return null;
+    }
+    // Get the hash before the version, so that it can't be of something newer
+    const hash = await this.store.getRootHash(this.key(slot, 'ancestor'));
+    return (await this.getVersion(slot)) === this.knownVersion ? hash : null;
   }
 
   // =============== | HELPERS | ===================
@@ -391,6 +441,7 @@ export class ProllyTreeStorage implements StateStorage {
     this.pending = undefined;
     this.pendingChanges = { local: [], ancestor: [] };
     this.knownVersion = undefined;
+    this.knownAncestor = undefined;
     // After any save that's still running, or that would bring the state back. What's in the slot is replaced later.
     this.lastFlush = this.lastFlush
       .then(() => this.classic.clearAll())

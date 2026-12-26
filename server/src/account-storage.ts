@@ -5,6 +5,7 @@ import {
   ConcurrentModificationError,
   ProllyTreeStore,
   type ContentHash,
+  type GcOptions,
   type JSONPatchDocument,
   type KeyString,
   type StorageAdapter,
@@ -12,12 +13,18 @@ import {
 import type DatabaseCallsAbstractBlob from './database-calls-abstract-blob';
 import BlobLocation from './database-calls-abstract-blob-types';
 import logger from './logger';
+import { TreeSync } from './tree-sync';
 
 const { toStored, fromStored } = SharedLib.storedFormat;
 const { TLSchemas, validateSchema } = SharedLib.schemaValidation;
 
 // Every chunk is a request, so they're larger than in the browser
 const CHUNK_SIZE = 64 * 1024;
+const CLEAN_UP_PERIOD_MS = 30 * 60 * 1000;
+// Old data can only be deleted once it's an hour old (see graceMs in prolly-tree-store), so wait until all of it is
+const CLEAN_UP_DELAY_MS = 2 * 60 * 60 * 1000;
+// A device that didn't sync for this long has to download everything the next time
+const FORGET_DEVICE_MS = 60 * 24 * 60 * 60 * 1000;
 const PRIVATE_FIELDS = [
   'passwordHash',
   'passwordTokenHash',
@@ -32,12 +39,12 @@ interface Base {
 }
 
 const toPlainJson = (value: any) => JSON.parse(JSON.stringify(value));
-const accountKey = (accountId: string) =>
+export const accountKey = (accountId: string) =>
   ProllyTreeStore.asKey(`${accountId}/current`);
 const privateKey = (accountId: string) => `private/${accountId}` as KeyString;
 
 /** Turns the library's errors into what the rest of the server knows from Google Cloud Storage */
-const translateErrors = async <T>(run: () => Promise<T>): Promise<T> => {
+export const translateErrors = async <T>(run: () => Promise<T>): Promise<T> => {
   try {
     return await run();
   } catch (e) {
@@ -59,6 +66,8 @@ const translateErrors = async <T>(run: () => Promise<T>): Promise<T> => {
  */
 export default class AccountStorage {
   readonly store: ProllyTreeStore;
+  /** When each account was last changed, unless it was cleaned up since */
+  private readonly changed = new Map<string, number>();
 
   constructor(readonly adapter: StorageAdapter) {
     this.store = new ProllyTreeStore({
@@ -66,6 +75,11 @@ export default class AccountStorage {
       sharedChunks: true,
       initialState: { chunkSize: CHUNK_SIZE },
     });
+  }
+
+  /** For the versions that a device got from its last syncs (see TreeSync) */
+  static deviceKey(accountId: string, deviceId: string, slot: number) {
+    return ProllyTreeStore.asKey(`${accountId}/device-${deviceId}-${slot}`);
   }
 
   async read(accountId: string): Promise<{ content: any; generation: Base }> {
@@ -120,6 +134,7 @@ export default class AccountStorage {
           Buffer.from(privateJson)
         );
         await this.store.put(key, stored);
+        this.markChanged(accountId);
         return;
       }
 
@@ -144,6 +159,7 @@ export default class AccountStorage {
           JSON.stringify(patch) as JSONPatchDocument,
           base.hash
         );
+        this.markChanged(accountId);
       }
     });
   }
@@ -151,11 +167,53 @@ export default class AccountStorage {
   async delete(accountId: string) {
     await this.store.delete(accountKey(accountId));
     await this.adapter.deleteBlob(privateKey(accountId));
+    await this.forgetDevices(accountId, Infinity);
+    this.changed.delete(accountId);
     // Nobody can be saving to it anymore, so even the newest data can go right away. The margin is for clocks that aren't in sync.
     await this.store.gc(accountKey(accountId), {
       graceMs: -60000,
       settleMs: 0,
     });
+  }
+
+  // =============== | CLEANING UP | ===================
+  // Changing an account leaves the old version of the changed chunks behind, because something else could be using them
+
+  markChanged(accountId: string) {
+    this.changed.set(accountId, Date.now());
+  }
+
+  startCleaningUp() {
+    setInterval(() => void this.cleanUp(), CLEAN_UP_PERIOD_MS).unref();
+  }
+
+  /** Deletes what's not needed anymore from accounts that changed since the last time, but not recently */
+  async cleanUp(now = Date.now(), gcOptions?: GcOptions) {
+    for (const [accountId, time] of [...this.changed]) {
+      if (now - time < CLEAN_UP_DELAY_MS) continue;
+      try {
+        await this.forgetDevices(accountId, now - FORGET_DEVICE_MS);
+        const count = await this.store.gc(accountKey(accountId), gcOptions);
+        logger.log(accountId, `Deleted ${count} old chunks`);
+        // Unless it was changed in the meantime
+        if (this.changed.get(accountId) === time)
+          this.changed.delete(accountId);
+      } catch (e) {
+        logger.warn(accountId, 'Could not clean up, trying again later', e);
+      }
+    }
+  }
+
+  private async forgetDevices(accountId: string, lastSyncBefore: number) {
+    const prefix = '__root__/';
+    const pointers = await this.adapter.listBlobVersions!(
+      `${prefix}${accountId}/device-`
+    );
+    for (const { key, updatedAt } of pointers) {
+      if (updatedAt < lastSyncBefore) {
+        await this.store.delete(key.slice(prefix.length) as KeyString);
+      }
+    }
   }
 
   async list(): Promise<string[]> {
@@ -179,6 +237,7 @@ export const withAccountStorage = <T extends DatabaseCallsAbstractBlob>(
   database: T,
   accounts: AccountStorage
 ): T => {
+  database.treeSync = new TreeSync(accounts, database);
   const isAccount = (location: unknown) => location === BlobLocation.DATA;
   const { readBlob, writeBlob, deleteBlob, exists } = database;
 

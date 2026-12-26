@@ -4,6 +4,7 @@ import HandledError from './handled-error';
 import logger from './logger';
 import BlobLocation from './database-calls-abstract-blob-types';
 import PatchManager from './patch-manager';
+import type { TreeSync } from './tree-sync';
 import { isWriteConflict } from './gcp-bucket-ops';
 
 const MAX_UPDATE_ATTEMPTS = 8;
@@ -14,6 +15,9 @@ const MAX_UPDATE_ATTEMPTS = 8;
  * Implementations need only defined setup in the constructor, exists, deleteBlob, writeBlob, and readBlob.
  */
 export default class DatabaseCallsAbstractBlob {
+  /** Only if accounts are stored in a way that allows it */
+  treeSync?: TreeSync;
+
   constructor() {
     if (this.constructor == DatabaseCallsAbstractBlob) {
       throw new Error("Abstract classes can't be instantiated.");

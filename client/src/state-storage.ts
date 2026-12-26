@@ -42,6 +42,11 @@ export interface StateStorage {
   // Wait for any pending asynchronous writes to land (e.g., the deferred IDB flush).
   // Synchronous implementations may resolve immediately.
   flush(): Promise<void>;
+  /**
+   * The root hash of the saved ancestor, for syncing by comparing hashes (see tree-sync.ts). Null if what's saved isn't the given
+   * ancestor, e.g. because another tab saved something. Only if this kind of storage has root hashes.
+   */
+  getAncestorHash?(ancestorState: TopLevelClient): Promise<string | null>;
 }
 
 export function migrateAndValidate(state: TopLevelClient): void {
