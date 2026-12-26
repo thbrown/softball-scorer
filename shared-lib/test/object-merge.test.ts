@@ -647,6 +647,12 @@ describe('PATCH: Edits and deletions of the same thing', () => {
     expect(merge(add, clear).teams[0].games[0].lineup).toEqual([]);
   });
 
+  test('move a hit whose location was cleared: it stays cleared', () => {
+    const at = (location: unknown) => ({ hits: [{ id: 'h', location }] });
+    const move = objectMerge.diff(at({ x: 1, y: 1 }), at({ x: 1, y: 2 }));
+    expect(objectMerge.patch(at(null), move, true)).toEqual(at(null));
+  });
+
   test('delete different games until none are left', () => {
     const merged = merge(deleteGame, (s) => s.teams[1].games.splice(1, 1));
     expect(merged.teams[1].games).toEqual([]);
