@@ -1,6 +1,5 @@
 import { defineConfig } from 'vitest/config';
 import path from 'path';
-import GithubActionsReporter from 'vitest-github-actions-reporter';
 
 const absolutePathAliases: Record<string, string> = {};
 
@@ -17,7 +16,7 @@ export default defineConfig((...args) => {
       env: { APP_PORT_OVERRIDE: '18888' },
       setupFiles: ['test/setup.ts'],
       reporters: process.env.GITHUB_ACTIONS
-        ? new GithubActionsReporter()
+        ? ['default', 'github-actions']
         : 'default',
       coverage: {
         provider: 'v8',
