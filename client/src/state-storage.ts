@@ -135,7 +135,11 @@ export class LocalStorageStorage implements StateStorage {
   }
 
   clearStorage(): void {
-    localStorage.clear();
+    // Not everything, because there are also settings in there
+    localStorage.removeItem(SCHEMA_VERSION);
+    localStorage.removeItem(LOCAL_DB_STATE);
+    localStorage.removeItem(ANCESTOR_DB_STATE);
+    localStorage.removeItem(APPLICATION_STATE);
   }
 
   flush(): Promise<void> {
