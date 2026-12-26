@@ -7,7 +7,11 @@ import { GlobalState } from 'state';
 import StateContainer from 'state-container';
 import { IndexedDBStorage } from '../src/state-storage';
 import { ProllyTreeStorage } from '../src/prolly-tree-storage';
-import { copyWithChanges, getChangesFromPatch } from '../src/state-changes';
+import {
+  findChanges,
+  getChangesFromPatch,
+  toPlainJson,
+} from '../src/state-changes';
 import mockData from './mock.json';
 
 const clone = (v) => JSON.parse(JSON.stringify(v));
@@ -66,7 +70,6 @@ describe('Prolly tree storage', () => {
       return { status: 200, body: { checksum } };
     });
     const expectSynced = async () => {
-      expect(state._getUnsyncedChanges()).toBeDefined(); // i.e. it won't compare everything
       expect(await state.sync()).toEqual(200);
       expect(server).toEqual(clone(state.getLocalState()));
       expect(state.getAncestorState()).toEqual(server);
@@ -171,8 +174,8 @@ describe('Prolly tree storage', () => {
     // If you add a function that edits the state, add it to this test
     const editors = Object.getOwnPropertyNames(GlobalState.prototype).filter(
       (name) =>
-        name !== '_onEdit' &&
-        /_onEdit\(/.test(GlobalState.prototype[name].toString())
+        !['_onEdit', '_edit'].includes(name) &&
+        /_(onE|e)dit\(/.test(GlobalState.prototype[name].toString())
     );
     expect(editors.filter((name) => !edits[name]).sort()).toEqual([
       'deleteAllData',
@@ -357,10 +360,10 @@ describe('Prolly tree storage', () => {
       patched.push(key.split('-')[1]);
       return await patchStore(key, ops);
     };
-    state.getLocalState().players[0].name = 'X';
-    const ancestor = clone(state.getLocalState());
-    const changes = [['players', ancestor.players[0].id]];
-    state.storage.saveDbState(state.getLocalState(), ancestor, {
+    const local = clone(state.getLocalState());
+    local.players[0].name = 'X';
+    const changes = [['players', local.players[0].id]];
+    state.storage.saveDbState(local, clone(local), {
       local: changes,
       ancestor: changes,
     });
@@ -382,8 +385,9 @@ describe('Prolly tree storage', () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     const before = await loadFresh();
     const game = state.getAllTeams()[0].games[0];
-    game.date = 'not a number';
-    state.setGameLineup(game.id, []);
+    state._edit(() => {
+      state._getMutableGame(game.id).date = 'not a number';
+    });
     await state.storage.flush();
     expect(await loadFresh()).toEqual(before);
   });
@@ -452,38 +456,65 @@ describe('getChangesFromPatch', () => {
   });
 });
 
-describe('copyWithChanges', () => {
+describe('findChanges', () => {
   const base = clone(mockData);
   const team = base.teams.find((t) => t.games.length > 1);
-
-  it('shares what did not change, and copies what did', () => {
-    const state = clone(base);
-    const edited = state.teams.find((t) => t.id === team.id);
-    edited.games[1].opponent = 'Edited';
-    const copy = copyWithChanges(state, base, [
-      ['teams', team.id, 'games', edited.games[1].id],
-    ]);
-    expect(copy).toEqual(state);
-    const copiedTeam = copy.teams.find((t) => t.id === team.id);
-    expect(copiedTeam.games[0]).toBe(team.games[0]);
-    expect(copy.players[0]).toBe(base.players[0]);
-
-    // Later edits must not reach the copy
-    edited.games[1].opponent = 'Edited again';
-    expect(copiedTeam.games[1].opponent).toEqual('Edited');
+  const editTeam = (edit) => ({
+    ...base,
+    teams: base.teams.map((t) => (t === team ? { ...t, ...edit } : t)),
   });
 
-  it('follows additions, removals and a new order without being told', () => {
-    const state = clone(base);
-    state.players.reverse();
-    state.players.pop();
-    state.players.push({ ...state.players[0], id: 'new' });
-    expect(copyWithChanges(state, base, [['players']])).toEqual(state);
+  it.each([
+    ['nothing', () => base, []],
+    [
+      'something inside of a game',
+      () =>
+        editTeam({
+          games: team.games.map((g, i) => (i ? g : { ...g, lineup: [] })),
+        }),
+      [['teams', team.id, 'games', team.games[0].id]],
+    ],
+    ['a team', () => editTeam({ name: 'X' }), [['teams', team.id]]],
+    [
+      'removed',
+      () => ({ ...base, players: base.players.slice(1) }),
+      [['players', base.players[0].id]],
+    ],
+    [
+      'replaced by something with another id',
+      () => ({
+        ...base,
+        players: [{ ...base.players[0], id: 'new' }, ...base.players.slice(1)],
+      }),
+      [['players', 'new'], ['players', base.players[0].id], ['players']],
+    ],
+    [
+      'the order',
+      () => ({ ...base, players: [...base.players].reverse() }),
+      [['players']],
+    ],
+    ['the account', () => ({ ...base, account: {} }), [['account']]],
+    [
+      'unknown, because an id is repeated',
+      () => ({ ...base, players: [...base.players, base.players[0]] }),
+      undefined,
+    ],
+  ])('%s', (_name, edit, expected) => {
+    expect(findChanges(base, edit())).toEqual(expected);
+  });
+});
+
+describe('toPlainJson', () => {
+  it('does the same as converting to JSON and back', () => {
+    const value = { a: undefined, b: [undefined, { c: undefined, d: 1 }, NaN] };
+    expect(toPlainJson(value)).toStrictEqual(clone(value));
+    expect(toPlainJson(value, clone(value))).toStrictEqual(clone(value));
   });
 
-  it('copies a list with repeated ids', () => {
-    const state = clone(base);
-    state.players.push({ ...state.players[0], name: 'Twin' });
-    expect(copyWithChanges(state, base, [])).toEqual(state);
+  it('keeps what does not need converting', () => {
+    const value = { a: { b: [1, null, 'x'] }, c: { d: undefined } };
+    const plain = toPlainJson(value);
+    expect(plain.a).toBe(value.a);
+    expect(toPlainJson(plain)).toBe(plain);
   });
 });

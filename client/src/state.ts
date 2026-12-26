@@ -1,4 +1,5 @@
 import network, { type NetworkResponse } from 'network';
+import { createDraft, finishDraft, isDraft } from 'immer';
 import SharedLib from 'shared-lib';
 import results, { type PlateAppearanceResult } from 'plate-appearance-results';
 import {
@@ -14,9 +15,10 @@ import StateContainer from 'state-container';
 import { LsMigrationError, LsSchemaVersionError } from './state-errors';
 import { createBrowserStorage } from './browser-storage';
 import {
-  copyWithChanges,
+  findChanges,
   getChangesFromPatch,
   takePage,
+  toPlainJson,
   type Change,
 } from './state-changes';
 
@@ -102,13 +104,6 @@ const decoratePlateAppearance = (pa: PlateAppearance, game?: Game) => ({
   date: game?.date,
 });
 
-/** Remembers how two states differ, so that we don't have to compare them. Only valid while both are still in use. */
-interface KnownChanges {
-  local: TopLevelClient;
-  ancestor: TopLevelClient;
-  changes: Change[];
-}
-
 export interface StatsObject {
   id?: string;
   name?: string;
@@ -157,10 +152,8 @@ export interface StatsObject {
 }
 
 /*
- * NOTE: Because we want all changes to the state to be done via the functions in this class
- * (as opposed to mutating objects that were returned from getters) we should consider deep
- * copying all objects returned by the getters, then recursively freezing them so the app
- * will throw an error when updates are done outside of this class.
+ * NOTE: The local state is immutable. All changes to it are made by the functions in this class, inside of _edit. Changing an
+ * object that was returned from a getter throws an error during development.
  */
 export class GlobalState {
   // Application State
@@ -184,8 +177,6 @@ export class GlobalState {
   initialLoad: Promise<void>; // Syncs wait for this
   isLoaded: boolean;
   editCount: number;
-  unsyncedChanges?: KnownChanges; // Undefined means anything may have changed
-  changesDuringSync?: Change[];
   maxUploadSize: number;
 
   constructor(
@@ -317,43 +308,37 @@ export class GlobalState {
     this.syncTimerTimestamp = null;
     this._setSyncState(SYNC_STATUS_ENUM.IN_PROGRESS, false);
     try {
-      // Save a deep copy of the local state. Parts that are the same in the ancestor are shared with it if we know which.
+      // This is what we're syncing. The user can keep editing, which makes a new state and leaves this one as it is.
       const localState = this.getLocalState();
       const ancestorState = this.getAncestorState();
-      const unsyncedChanges = this._getUnsyncedChanges();
-      let localStateCopyPreRequest: TopLevelClient = unsyncedChanges
-        ? copyWithChanges(localState, ancestorState, unsyncedChanges)
-        : JSON.parse(JSON.stringify(localState));
-      this.changesDuringSync = [];
+      const { replaceCount } = this.LOCAL_DB_STATE_CONT;
+      let stateToSync = localState;
 
-      // Get the patch ready to send to the server. This works from the copy because the user can keep editing in between steps.
+      // Get the patch ready to send to the server
       await letPageRespond();
       let patch = SharedLib.objectMerge.diff(
         ancestorState,
-        localStateCopyPreRequest
+        stateToSync
       );
 
       // Too much for one request? Then sync as if the user had only made some of the changes so far. The rest is handled like
       // edits made during the request, and sent by the next sync, which follows right after this one.
       const isPartial = JSON.stringify(patch).length > this.maxUploadSize;
-      const unsentChanges = isPartial
-        ? (unsyncedChanges ?? getChangesFromPatch(patch))
-        : [];
       if (isPartial) {
         await letPageRespond();
-        localStateCopyPreRequest = takePage(
+        stateToSync = takePage(
           ancestorState,
-          localStateCopyPreRequest,
+          localState,
           this.maxUploadSize
         );
         patch = SharedLib.objectMerge.diff(
           ancestorState,
-          localStateCopyPreRequest
+          stateToSync
         );
       }
       await letPageRespond();
       const checksum = await SharedLib.commonUtils.getHashWithPauses(
-        localStateCopyPreRequest,
+        stateToSync,
         letPageRespond
       );
       const body = {
@@ -378,7 +363,7 @@ export class GlobalState {
 
         // The local state was swapped out while we were syncing (e.g. re-loaded from storage when the window regained focus).
         // This response is for the old one. Applying it would overwrite any edits that only the new one has, so start over.
-        if (this.getLocalState() !== localState) {
+        if (this.LOCAL_DB_STATE_CONT.replaceCount !== replaceCount) {
           return await this._retrySync(response.status, fullSync);
         }
 
@@ -390,14 +375,7 @@ export class GlobalState {
           serverState.checksum === checksum;
         if (serverHasNoUpdates) {
           console.log('[SYNC] Sync was successful! No updates from server');
-          this.setAncestorState(localStateCopyPreRequest);
-          this._setUnsyncedChanges(
-            unsentChanges &&
-              this.changesDuringSync && [
-                ...unsentChanges,
-                ...this.changesDuringSync,
-              ]
-          );
+          this.setAncestorState(stateToSync);
           reRender();
           this._saveAfterSync(patch);
           return await this._finishSyncOrContinue(response.status, isPartial);
@@ -409,17 +387,17 @@ export class GlobalState {
           // The entire state was sent, we can just save it directly
           tempAncestor = serverState.base;
         } else if (serverState.patch) {
-          // Patch was sent, apply the patch to a copy of the local state
+          // Patch was sent, apply the patch to the local state
           console.log(`[SYNC] Applying patch (${serverState.patch.length})`);
 
           // The local state with the server updates is the new ancestor
           tempAncestor = SharedLib.objectMerge.patch(
-            localStateCopyPreRequest,
+            stateToSync,
             serverState.patch as any
           );
         } else {
           console.log('[SYNC] No updates received from server');
-          tempAncestor = localStateCopyPreRequest;
+          tempAncestor = stateToSync;
         }
 
         // TODO: we want to always set the local state before the ancestor state to avoid deletion on partial execution.
@@ -486,38 +464,35 @@ export class GlobalState {
         }
 
         // Hashing gave the user another chance to do something. There must be no more pauses from here on.
-        if (this.getLocalState() !== localState) {
+        if (this.LOCAL_DB_STATE_CONT.replaceCount !== replaceCount) {
           return await this._retrySync(response.status, fullSync);
         }
 
         // Gather any changes that were made locally since we made the copy
         const localChangesDuringRequest = SharedLib.objectMerge.diff(
-          localStateCopyPreRequest,
-          localState
+          stateToSync,
+          this.getLocalState()
         );
 
         console.log('[SYNC] Local changes', localChangesDuringRequest);
 
-        // Copy
-        let newLocalState = JSON.parse(JSON.stringify(tempAncestor));
+        // Apply them to the new local state
+        const newLocalState =
+          localChangesDuringRequest.length > 0
+            ? SharedLib.objectMerge.patch(
+                tempAncestor,
+                localChangesDuringRequest,
+                true
+              )
+            : tempAncestor;
 
-        // Apply any changes that were made during the request to the new local state (Presumably this will be a no-op most times)
-        newLocalState = SharedLib.objectMerge.patch(
-          newLocalState,
-          localChangesDuringRequest,
-          true
-        );
-
-        // Set local state to a copy of ancestor state (w/ localChangesDuringRequest applied)
+        // Set local state to the ancestor state (w/ localChangesDuringRequest applied)
         this.setLocalStateNoSideEffects(newLocalState);
 
         // Now set the ancestor, it's important to do this last as having an updated ancestor but not an updated local state would cause
         // a patch with deletions possibly resulting in data loss.
         if (tempAncestor) {
           this.setAncestorState(tempAncestor);
-          this._setUnsyncedChanges(
-            getChangesFromPatch(localChangesDuringRequest)
-          );
         }
 
         reRender();
@@ -683,7 +658,7 @@ export class GlobalState {
 
   setLocalState(newState: TopLevelClient): void {
     SharedLib.schemaValidation.validateSchema(newState, TLSchemas.CLIENT);
-    this.LOCAL_DB_STATE_CONT.set(newState);
+    this.LOCAL_DB_STATE_CONT.set(toPlainJson(newState));
     this._onEdit();
   }
 
@@ -723,33 +698,36 @@ export class GlobalState {
   }
 
   addTeam(teamName: string): Team {
-    const localState = this.getLocalState();
-    const team: Team = {
-      id: asTeamId(getNextId()),
-      name: teamName,
-      games: [],
-    };
-    localState.teams.push(team);
-    this.INDEX.addTeam(team.id);
-    this._onEdit(['teams', team.id]);
-    return team;
+    return this._edit(() => {
+      const localState = this.getLocalState();
+      const team: Team = {
+        id: asTeamId(getNextId()),
+        name: teamName,
+        games: [],
+      };
+      localState.teams.push(team);
+      this.INDEX.addTeam(team.id);
+      return team;
+    });
   }
 
   replaceTeam(oldTeamId: TeamId, newTeam: Team): void {
-    const localState = this.getLocalState();
-    const oldTeamIndex = this.INDEX.getTeamIndex(oldTeamId);
-    if (oldTeamIndex === undefined) {
-      throw new Error(`Team with id ${oldTeamId} not found`);
-    }
-    localState.teams[Number(oldTeamIndex)] = newTeam;
-    this._onEdit(['teams', oldTeamId], ['teams', newTeam.id]);
+    this._edit(() => {
+      const localState = this.getLocalState();
+      const oldTeamIndex = this.INDEX.getTeamIndex(oldTeamId);
+      if (oldTeamIndex === undefined) {
+        throw new Error(`Team with id ${oldTeamId} not found`);
+      }
+      localState.teams[Number(oldTeamIndex)] = newTeam;
+    });
   }
 
   removeTeam(teamId: TeamId): void {
-    const localState = this.getLocalState();
-    const teamIndex = this.INDEX.getTeamIndex(teamId);
-    localState.teams.splice(Number(teamIndex), 1);
-    this._onEdit(['teams', teamId]);
+    this._edit(() => {
+      const localState = this.getLocalState();
+      const teamIndex = this.INDEX.getTeamIndex(teamId);
+      localState.teams.splice(Number(teamIndex), 1);
+    });
   }
 
   // PLAYER
@@ -770,41 +748,43 @@ export class GlobalState {
   }
 
   addPlayer(playerName: string, gender: string): Player {
-    const id = asPlayerId(getNextId());
-    const newState = this.getLocalState();
-    const player: Player = {
-      id: id,
-      name: playerName,
-      gender: gender,
-      songLink: null,
-      songStart: null,
-    };
-    newState.players.push(player);
-    this.INDEX.addPlayer(player.id);
-    this._onEdit(['players', player.id]);
-    return player;
+    return this._edit(() => {
+      const id = asPlayerId(getNextId());
+      const newState = this.getLocalState();
+      const player: Player = {
+        id: id,
+        name: playerName,
+        gender: gender,
+        songLink: null,
+        songStart: null,
+      };
+      newState.players.push(player);
+      this.INDEX.addPlayer(player.id);
+      return player;
+    });
   }
 
   replacePlayer(playerId: PlayerId, newPlayer: Player): void {
-    const localState = this.getLocalState();
-    const oldPlayerIndex = this.INDEX.getPlayerIndex(playerId);
-    localState.players[Number(oldPlayerIndex)] = newPlayer;
-    this._onEdit(['players', playerId], ['players', newPlayer.id]);
+    this._edit(() => {
+      const localState = this.getLocalState();
+      const oldPlayerIndex = this.INDEX.getPlayerIndex(playerId);
+      localState.players[Number(oldPlayerIndex)] = newPlayer;
+    });
   }
 
   removePlayer(playerId: PlayerId): boolean {
     if (
-      this.getGamesWithPlayerInLineup(playerId).length === 0 &&
-      this.getGamesWherePlayerHasPlateAppearances(playerId).length === 0
+      this.getGamesWithPlayerInLineup(playerId).length > 0 ||
+      this.getGamesWherePlayerHasPlateAppearances(playerId).length > 0
     ) {
+      return false;
+    }
+    this._edit(() => {
       const localState = this.getLocalState();
       const playerIndex = this.INDEX.getPlayerIndex(playerId);
       localState.players.splice(Number(playerIndex), 1);
-      this._onEdit(['players', playerId]);
-      return true;
-    } else {
-      return false;
-    }
+    });
+    return true;
   }
 
   // OPTIMIZATION
@@ -823,46 +803,49 @@ export class GlobalState {
     teamList?: TeamId[],
     lineupType?: number
   ): Optimization {
-    const id = asOptimizationId(getNextId());
-    const localState = this.getLocalState();
-    const optimization: Optimization = {
-      id: id,
-      name: name,
-      customOptionsData: {},
-      overrideData: {},
-      resultData: {},
-      statusMessage: null,
-      sendEmail: false,
-      teamList: teamList ? teamList : this.getAllTeams().map((t) => t.id),
-      gameList: [],
-      playerList: playerList ? playerList : [],
-      lineupType: lineupType === undefined ? 0 : lineupType,
-      optimizerType:
-        SharedLib.constants.OPTIMIZATION_TYPE_ENUM.MONTE_CARLO_ADAPTIVE,
-      inputSummaryData: {},
-    };
-    localState.optimizations.push(optimization);
-    this.INDEX.addOptimization(optimization.id);
-    this._onEdit(['optimizations', optimization.id]);
-    return optimization;
+    return this._edit(() => {
+      const id = asOptimizationId(getNextId());
+      const localState = this.getLocalState();
+      const optimization: Optimization = {
+        id: id,
+        name: name,
+        customOptionsData: {},
+        overrideData: {},
+        resultData: {},
+        statusMessage: null,
+        sendEmail: false,
+        teamList: teamList ? teamList : this.getAllTeams().map((t) => t.id),
+        gameList: [],
+        playerList: playerList ? playerList : [],
+        lineupType: lineupType === undefined ? 0 : lineupType,
+        optimizerType:
+          SharedLib.constants.OPTIMIZATION_TYPE_ENUM.MONTE_CARLO_ADAPTIVE,
+        inputSummaryData: {},
+      };
+      localState.optimizations.push(optimization);
+      this.INDEX.addOptimization(optimization.id);
+      return optimization;
+    });
   }
 
   replaceOptimization(
     optimizationId: OptimizationId,
     newOptimization: Optimization
   ): void {
-    const localState = this.getLocalState();
-    const oldOptimizationIndex =
-      this.INDEX.getOptimizationIndex(optimizationId);
-    localState.optimizations[Number(oldOptimizationIndex)] = newOptimization;
-    this._onEdit(['optimizations', optimizationId], ['optimizations', newOptimization.id]);
+    this._edit(() => {
+      const localState = this.getLocalState();
+      const oldOptimizationIndex =
+        this.INDEX.getOptimizationIndex(optimizationId);
+      localState.optimizations[Number(oldOptimizationIndex)] = newOptimization;
+    });
   }
 
   removeOptimization(optimizationId: OptimizationId): void {
-    const localState = this.getLocalState();
-    const optIndex = this.INDEX.getOptimizationIndex(optimizationId);
-    localState.optimizations.splice(Number(optIndex), 1);
-    this._onEdit(['optimizations', optimizationId]);
+    this._edit(() => {
+      const localState = this.getLocalState();
+      const optIndex = this.INDEX.getOptimizationIndex(optimizationId);
+      localState.optimizations.splice(Number(optIndex), 1);
+    });
   }
 
   getUsedOptimizers() {
@@ -875,28 +858,30 @@ export class GlobalState {
 
   // Set a field on the specified optimization object
   setOptimizationField(optimizationId: OptimizationId, fieldName: string, fieldValue: unknown): void {
-    const optimization = this.INDEX.getOptimization(optimizationId);
-    if (!optimization) {
-      return;
-    }
-    (optimization as Record<string, unknown>)[fieldName] = fieldValue;
-    this._onEdit(['optimizations', optimizationId]);
+    this._edit(() => {
+      const optimization = this.INDEX.getOptimization(optimizationId);
+      if (!optimization) {
+        return;
+      }
+      (optimization as Record<string, unknown>)[fieldName] = fieldValue;
+    });
   }
 
   // Set a field on the customOptions field
   setOptimizationCustomOptionsDataField(optimizationId: OptimizationId, fieldName: string, fieldValue: unknown): void {
-    const optimization = this.INDEX.getOptimization(optimizationId);
-    if (!optimization) {
-      return;
-    }
-    const customOptionsData = optimization.customOptionsData;
-    if (fieldValue === undefined) {
-      delete customOptionsData[fieldName];
-    } else {
-      customOptionsData[fieldName] = fieldValue as string | number | boolean | unknown[] | null;
-    }
-    optimization.customOptionsData = customOptionsData;
-    this._onEdit(['optimizations', optimizationId]);
+    this._edit(() => {
+      const optimization = this.INDEX.getOptimization(optimizationId);
+      if (!optimization) {
+        return;
+      }
+      const customOptionsData = optimization.customOptionsData;
+      if (fieldValue === undefined) {
+        delete customOptionsData[fieldName];
+      } else {
+        customOptionsData[fieldName] = fieldValue as string | number | boolean | unknown[] | null;
+      }
+      optimization.customOptionsData = customOptionsData;
+    });
   }
 
   getOptimizationOverridesForPlayer(optimizationId: OptimizationId, playerId: PlayerId): PlateAppearance[] {
@@ -922,28 +907,29 @@ export class GlobalState {
   }
 
   duplicateOptimization(optimizationId: OptimizationId): void {
-    const toDuplicate = this.getOptimization(optimizationId);
-    if (!toDuplicate) {
-      return;
-    }
-    const localState = this.getLocalState();
-    const duplicatedOptimization = JSON.parse(JSON.stringify(toDuplicate));
+    this._edit(() => {
+      const toDuplicate = this.getOptimization(optimizationId);
+      if (!toDuplicate) {
+        return;
+      }
+      const localState = this.getLocalState();
+      const duplicatedOptimization = JSON.parse(JSON.stringify(toDuplicate));
 
-    // Reset the any status fields and de-duplicate unique fields
-    duplicatedOptimization.id = asOptimizationId(getNextId());
+      // Reset the any status fields and de-duplicate unique fields
+      duplicatedOptimization.id = asOptimizationId(getNextId());
 
-    const newName = getNextName(duplicatedOptimization.name);
-    duplicatedOptimization.name = newName.substring(0, 49); // Prevent the name form being too long
-    duplicatedOptimization.resultData = {};
-    duplicatedOptimization.statusMessage = null;
-    duplicatedOptimization.inputSummaryData = {};
+      const newName = getNextName(duplicatedOptimization.name);
+      duplicatedOptimization.name = newName.substring(0, 49); // Prevent the name form being too long
+      duplicatedOptimization.resultData = {};
+      duplicatedOptimization.statusMessage = null;
+      duplicatedOptimization.inputSummaryData = {};
 
-    // Read-only fields
-    delete duplicatedOptimization.status;
-    delete duplicatedOptimization.pause;
+      // Read-only fields
+      delete duplicatedOptimization.status;
+      delete duplicatedOptimization.pause;
 
-    localState.optimizations.push(duplicatedOptimization);
-    this._onEdit(['optimizations', duplicatedOptimization.id]);
+      localState.optimizations.push(duplicatedOptimization);
+    });
   }
 
   // OPTIMIZATION OVERRIDES - Plate appearances that supersede historical hitting data while running the optimization
@@ -957,50 +943,52 @@ export class GlobalState {
   }
 
   addOptimizationOverridePlateAppearance(optimizationId: OptimizationId, playerId: PlayerId): PlateAppearance {
-    const optimization = this.INDEX.getOptimization(optimizationId);
-    if (!optimization) {
-      throw new Error(`Optimization ${optimizationId} not found`);
-    }
-    const allOverrides = optimization.overrideData;
+    return this._edit(() => {
+      const optimization = this.INDEX.getOptimization(optimizationId);
+      if (!optimization) {
+        throw new Error(`Optimization ${optimizationId} not found`);
+      }
+      const allOverrides = optimization.overrideData;
 
-    const playerOverrides = allOverrides[playerId];
-    const addedPa = this.getNewPlateAppearance(playerId);
+      const playerOverrides = allOverrides[playerId];
+      const addedPa = this.getNewPlateAppearance(playerId);
 
-    if (!playerOverrides) {
-      allOverrides[playerId] = [addedPa];
-    } else {
-      allOverrides[playerId].push(addedPa);
-    }
+      if (!playerOverrides) {
+        allOverrides[playerId] = [addedPa];
+      } else {
+        allOverrides[playerId].push(addedPa);
+      }
 
-    optimization.overrideData = allOverrides;
-    this.INDEX.addPaToOptimization(addedPa.id, playerId, optimization.id);
-    this._onEdit(['optimizations', optimizationId]);
-    return { ...addedPa };
+      optimization.overrideData = allOverrides;
+      this.INDEX.addPaToOptimization(addedPa.id, playerId, optimization.id);
+      return { ...addedPa };
+    });
   }
 
   removeOptimizationOverridePlateAppearance(optimizationId: OptimizationId, playerId: PlayerId, paId: PlateAppearanceId): void {
-    const optimization = this.INDEX.getOptimization(optimizationId);
-    if (!optimization) {
-      return;
-    }
-    const allOverrides = optimization.overrideData;
+    this._edit(() => {
+      const optimization = this.INDEX.getOptimization(optimizationId);
+      if (!optimization) {
+        return;
+      }
+      const allOverrides = optimization.overrideData;
 
-    const playerOverrides = allOverrides[playerId];
-    if (!playerOverrides) {
-      return;
-    }
-    const paIndex = this.INDEX.getPaFromOptimizationIndex(paId);
-    if (paIndex === undefined) {
-      return;
-    }
+      const playerOverrides = allOverrides[playerId];
+      if (!playerOverrides) {
+        return;
+      }
+      const paIndex = this.INDEX.getPaFromOptimizationIndex(paId);
+      if (paIndex === undefined) {
+        return;
+      }
 
-    playerOverrides.splice(Number(paIndex), 1);
+      playerOverrides.splice(Number(paIndex), 1);
 
-    // Remove the player entry if the array is empty
-    if (playerOverrides.length === 0) {
-      delete allOverrides[playerId];
-    }
-    this._onEdit(['optimizations', optimizationId]);
+      // Remove the player entry if the array is empty
+      if (playerOverrides.length === 0) {
+        delete allOverrides[playerId];
+      }
+    });
   }
 
   replaceOptimizationOverridePlateAppearance(
@@ -1009,58 +997,61 @@ export class GlobalState {
     paId: PlateAppearanceId,
     paToAdd: PlateAppearance
   ): void {
-    const optimization = this.INDEX.getOptimization(optimizationId);
-    if (!optimization) {
-      return;
-    }
-    const allOverrides = optimization.overrideData;
-    const playerOverrides = allOverrides[playerId];
-    if (!playerOverrides) {
-      return;
-    }
+    this._edit(() => {
+      const optimization = this.INDEX.getOptimization(optimizationId);
+      if (!optimization) {
+        return;
+      }
+      const allOverrides = optimization.overrideData;
+      const playerOverrides = allOverrides[playerId];
+      if (!playerOverrides) {
+        return;
+      }
 
-    const paIndex = this.INDEX.getPaFromOptimizationIndex(paId);
-    if (paIndex === undefined) {
-      return;
-    }
-    playerOverrides[Number(paIndex)] = paToAdd;
-    this._onEdit(['optimizations', optimizationId]);
+      const paIndex = this.INDEX.getPaFromOptimizationIndex(paId);
+      if (paIndex === undefined) {
+        return;
+      }
+      playerOverrides[Number(paIndex)] = paToAdd;
+    });
   }
 
   // GAME
 
   addGame(teamId: TeamId, opposingTeamName: string): Game {
-    const newState = this.getLocalState();
-    const team = this.INDEX.getTeam(teamId);
-    if (!team) {
-      throw new Error(`Team with id ${teamId} not found`);
-    }
-    let lastLineup: PlayerId[] = [];
-    let lastLineupType = 0;
-    if (team.games.length) {
-      const lastGame = team.games[team.games.length - 1];
-      lastLineupType = lastGame.lineupType;
-      lastLineup = lastGame.lineup.slice().map(asPlayerId);
-    }
-    const game = this.getNewGame(opposingTeamName, lastLineup, lastLineupType);
-    team.games.push(game);
-    this.INDEX.addGame(game.id, team.id);
-    this._onEdit(['teams', teamId, 'games', game.id]);
-    return game;
+    return this._edit(() => {
+      const newState = this.getLocalState();
+      const team = this.INDEX.getTeam(teamId);
+      if (!team) {
+        throw new Error(`Team with id ${teamId} not found`);
+      }
+      let lastLineup: PlayerId[] = [];
+      let lastLineupType = 0;
+      if (team.games.length) {
+        const lastGame = team.games[team.games.length - 1];
+        lastLineupType = lastGame.lineupType;
+        lastLineup = lastGame.lineup.slice().map(asPlayerId);
+      }
+      const game = this.getNewGame(opposingTeamName, lastLineup, lastLineupType);
+      team.games.push(game);
+      this.INDEX.addGame(game.id, team.id);
+      return game;
+    });
   }
 
   replaceGame(oldGameId: GameId, teamId: TeamId, newGame: Game): void {
-    const localState = this.getLocalState();
-    const team = this.INDEX.getTeamForGame(oldGameId);
-    if (team === undefined) {
-      const msg = `Failed to replaceGame, failed to get team for game id '${oldGameId}', the game does not exist`;
-      console.error(msg);
-      throw new Error(msg);
-    }
-    const teamIndex = this.INDEX.getTeamIndex(team.id);
-    const oldGameIndex = this.INDEX.getGameIndex(oldGameId);
-    localState.teams[Number(teamIndex)].games[Number(oldGameIndex)] = newGame;
-    this._onEdit(['teams', team.id, 'games', oldGameId], ['teams', team.id, 'games', newGame.id]);
+    this._edit(() => {
+      const localState = this.getLocalState();
+      const team = this.INDEX.getTeamForGame(oldGameId);
+      if (team === undefined) {
+        const msg = `Failed to replaceGame, failed to get team for game id '${oldGameId}', the game does not exist`;
+        console.error(msg);
+        throw new Error(msg);
+      }
+      const teamIndex = this.INDEX.getTeamIndex(team.id);
+      const oldGameIndex = this.INDEX.getGameIndex(oldGameId);
+      localState.teams[Number(teamIndex)].games[Number(oldGameIndex)] = newGame;
+    });
   }
 
   getGameObjects(gameId: GameId): { game: Game; team: Team } | undefined {
@@ -1080,6 +1071,7 @@ export class GlobalState {
     return game === undefined ? undefined : { ...game };
   }
 
+  /** Only inside of _edit */
   _getMutableGame(gameId: GameId): Game {
     const localState = this.getLocalState();
     const team = this.INDEX.getTeamForGame(gameId);
@@ -1165,81 +1157,86 @@ export class GlobalState {
   }
 
   setGameLineup(gameId: GameId, newLineup: PlayerId[]): void {
-    const game = this._getMutableGame(gameId);
-    game.lineup = newLineup;
-    this._onEdit(...this._gameChange(gameId));
+    this._edit(() => {
+      const game = this._getMutableGame(gameId);
+      game.lineup = newLineup;
+    });
   }
 
   addPlayerToLineup(gameId: GameId, playerId: PlayerId): void {
-    const game = this._getMutableGame(gameId);
-    game.lineup.push(playerId);
-    this._onEdit(...this._gameChange(gameId));
+    this._edit(() => {
+      const game = this._getMutableGame(gameId);
+      game.lineup.push(playerId);
+    });
   }
 
   updateLineup(gameId: GameId, playerId: PlayerId, newIndex: number): void {
-    const game = this._getMutableGame(gameId);
-    const playerIndex = game.lineup.indexOf(playerId);
-    game.lineup.splice(playerIndex, 1);
-    game.lineup.splice(newIndex, 0, playerId);
-    this._onEdit(...this._gameChange(gameId));
+    this._edit(() => {
+      const game = this._getMutableGame(gameId);
+      const playerIndex = game.lineup.indexOf(playerId);
+      game.lineup.splice(playerIndex, 1);
+      game.lineup.splice(newIndex, 0, playerId);
+    });
   }
 
   removePlayerFromLineup(gameId: GameId, playerId: PlayerId): void {
-    const game = this._getMutableGame(gameId);
-    const index = game.lineup.indexOf(playerId);
-    game.lineup.splice(index, 1);
-    this._onEdit(...this._gameChange(gameId));
+    this._edit(() => {
+      const game = this._getMutableGame(gameId);
+      const index = game.lineup.indexOf(playerId);
+      game.lineup.splice(index, 1);
+    });
   }
 
   removeGame(gameId: GameId): void {
-    const localState = this.getLocalState();
-    const team = this.INDEX.getTeamForGame(gameId);
-    if (team === undefined) {
-      const msg = `Failed to removeGame, failed to get team for game id '${gameId}', the game does not exist`;
-      console.error(msg);
-      throw new Error(msg);
-    }
-    const teamIndex = this.INDEX.getTeamIndex(team.id);
-    if (teamIndex === undefined) {
-      throw new Error(`Team index not found for team ${team.id}`);
-    }
-    const gameIndex = this.INDEX.getGameIndex(gameId);
-    if (gameIndex === undefined) {
-      throw new Error(`Game index not found for game ${gameId}`);
-    }
-    localState.teams[Number(teamIndex)].games.splice(Number(gameIndex), 1);
-    this._onEdit(['teams', team.id, 'games', gameId]);
+    this._edit(() => {
+      const localState = this.getLocalState();
+      const team = this.INDEX.getTeamForGame(gameId);
+      if (team === undefined) {
+        const msg = `Failed to removeGame, failed to get team for game id '${gameId}', the game does not exist`;
+        console.error(msg);
+        throw new Error(msg);
+      }
+      const teamIndex = this.INDEX.getTeamIndex(team.id);
+      if (teamIndex === undefined) {
+        throw new Error(`Team index not found for team ${team.id}`);
+      }
+      const gameIndex = this.INDEX.getGameIndex(gameId);
+      if (gameIndex === undefined) {
+        throw new Error(`Game index not found for game ${gameId}`);
+      }
+      localState.teams[Number(teamIndex)].games.splice(Number(gameIndex), 1);
+    });
   }
 
-  setScoreAdjustment(game: Game, inning: number, increment: number, scoreKey: 'scoreUs' | 'scoreThem'): Game {
-    const teamScoreObj = game[scoreKey];
-    if (teamScoreObj[inning] !== undefined) {
-      teamScoreObj[inning] += increment;
-    } else {
-      teamScoreObj[inning] = increment;
-    }
-    if (teamScoreObj[inning] === 0) {
-      delete teamScoreObj[inning];
-    }
-
-    this._onEdit(...this._gameChange(game.id));
-    return game;
+  setScoreAdjustment(game: Game, inning: number, increment: number, scoreKey: 'scoreUs' | 'scoreThem'): void {
+    this._edit(() => {
+      const teamScoreObj = this._getMutableGame(game.id)[scoreKey];
+      if (teamScoreObj[inning] !== undefined) {
+        teamScoreObj[inning] += increment;
+      } else {
+        teamScoreObj[inning] = increment;
+      }
+      if (teamScoreObj[inning] === 0) {
+        delete teamScoreObj[inning];
+      }
+    });
   }
 
   // PLATE APPEARANCE
 
   addPlateAppearance(playerId: PlayerId, gameId: GameId): PlateAppearance {
-    const gameObjects = this.getGameObjects(gameId);
-    if (!gameObjects) {
-      throw new Error(`Game with id ${gameId} not found`);
-    }
-    const { game, team } = gameObjects;
-    const plateAppearances = game.plateAppearances;
-    const plateAppearance = this.getNewPlateAppearance(playerId);
-    plateAppearances.push(plateAppearance);
-    this.INDEX.addPlateAppearance(plateAppearance.id, team.id, game.id);
-    this._onEdit(['teams', team.id, 'games', gameId]);
-    return plateAppearance;
+    return this._edit(() => {
+      const gameObjects = this.getGameObjects(gameId);
+      if (!gameObjects) {
+        throw new Error(`Game with id ${gameId} not found`);
+      }
+      const { game, team } = gameObjects;
+      const plateAppearances = game.plateAppearances;
+      const plateAppearance = this.getNewPlateAppearance(playerId);
+      plateAppearances.push(plateAppearance);
+      this.INDEX.addPlateAppearance(plateAppearance.id, team.id, game.id);
+      return plateAppearance;
+    });
   }
 
   replacePlateAppearance(
@@ -1248,26 +1245,27 @@ export class GlobalState {
     teamId: TeamId,
     newPa: PlateAppearance
   ): void {
-    const localState = this.getLocalState();
-    const team = this.INDEX.getTeamForPa(plateAppearanceId);
-    if (!team) {
-      throw new Error(
-        `Team not found for plate appearance ${plateAppearanceId}`
-      );
-    }
-    const teamIndex = this.INDEX.getTeamIndex(team.id);
-    const game = this.INDEX.getGameForPa(plateAppearanceId);
-    if (!game) {
-      throw new Error(
-        `Game not found for plate appearance ${plateAppearanceId}`
-      );
-    }
-    const gameIndex = this.INDEX.getGameIndex(game.id);
-    const paIndex = this.INDEX.getPaIndex(plateAppearanceId);
-    localState.teams[Number(teamIndex)].games[
-      Number(gameIndex)
-    ].plateAppearances[Number(paIndex)] = newPa;
-    this._onEdit(['teams', team.id, 'games', game.id]);
+    this._edit(() => {
+      const localState = this.getLocalState();
+      const team = this.INDEX.getTeamForPa(plateAppearanceId);
+      if (!team) {
+        throw new Error(
+          `Team not found for plate appearance ${plateAppearanceId}`
+        );
+      }
+      const teamIndex = this.INDEX.getTeamIndex(team.id);
+      const game = this.INDEX.getGameForPa(plateAppearanceId);
+      if (!game) {
+        throw new Error(
+          `Game not found for plate appearance ${plateAppearanceId}`
+        );
+      }
+      const gameIndex = this.INDEX.getGameIndex(game.id);
+      const paIndex = this.INDEX.getPaIndex(plateAppearanceId);
+      localState.teams[Number(teamIndex)].games[
+        Number(gameIndex)
+      ].plateAppearances[Number(paIndex)] = newPa;
+    });
   }
 
   getPlateAppearance(paId: PlateAppearanceId | string): PlateAppearance | undefined {
@@ -1655,54 +1653,64 @@ export class GlobalState {
     return game.plateAppearances.map((pa) => decoratePlateAppearance(pa, game));
   }
 
+  _getPlateAppearanceToEdit(plateAppearanceId: PlateAppearanceId): PlateAppearance {
+    const plateAppearance = this.INDEX.getPa(plateAppearanceId);
+    if (!plateAppearance) {
+      throw new Error(`Plate appearance ${plateAppearanceId} not found`);
+    }
+    return plateAppearance;
+  }
+
   updatePlateAppearanceResult(plateAppearance: PlateAppearance, result: string | null): void {
-    plateAppearance.result = result;
-    this._onEdit(...this._plateAppearanceChange(plateAppearance.id));
+    this._edit(() => {
+      this._getPlateAppearanceToEdit(plateAppearance.id).result = result;
+    });
   }
 
   updatePlateAppearanceLocation(plateAppearance: PlateAppearance, location: [number, number]): void {
-    plateAppearance.location = {
-      x: Math.floor(location[0]),
-      y: Math.floor(location[1])
-    };
-    this._onEdit(...this._plateAppearanceChange(plateAppearance.id));
+    this._edit(() => {
+      this._getPlateAppearanceToEdit(plateAppearance.id).location = {
+        x: Math.floor(location[0]),
+        y: Math.floor(location[1])
+      };
+    });
   }
 
   removePlateAppearance(plateAppearanceId: PlateAppearanceId): void {
-    const pa = this.getPlateAppearance(plateAppearanceId);
-    if (pa === undefined) {
-      throw new Error(
-        'Attempted to delete a plate appearance that does not exist'
+    this._edit(() => {
+      const pa = this.getPlateAppearance(plateAppearanceId);
+      if (pa === undefined) {
+        throw new Error(
+          'Attempted to delete a plate appearance that does not exist'
+        );
+      }
+      const localState = this.getLocalState();
+      const team = this.INDEX.getTeamForPa(plateAppearanceId);
+      if (!team) {
+        throw new Error(`Team not found for plate appearance ${plateAppearanceId}`);
+      }
+      const teamIndex = this.INDEX.getTeamIndex(team.id);
+      if (teamIndex === undefined) {
+        throw new Error(`Team index not found for team ${team.id}`);
+      }
+      const game = this.INDEX.getGameForPa(plateAppearanceId);
+      if (!game) {
+        throw new Error(`Game not found for plate appearance ${plateAppearanceId}`);
+      }
+      const gameIndex = this.INDEX.getGameIndex(game.id);
+      if (gameIndex === undefined) {
+        throw new Error(`Game index not found for game ${game.id}`);
+      }
+      const paIndex = this.INDEX.getPaIndex(plateAppearanceId);
+      if (paIndex === undefined) {
+        throw new Error(`PA index not found for plate appearance ${plateAppearanceId}`);
+      }
+
+      localState.teams[Number(teamIndex)].games[Number(gameIndex)].plateAppearances.splice(
+        Number(paIndex),
+        1
       );
-    }
-    const localState = this.getLocalState();
-    const team = this.INDEX.getTeamForPa(plateAppearanceId);
-    if (!team) {
-      throw new Error(`Team not found for plate appearance ${plateAppearanceId}`);
-    }
-    const teamIndex = this.INDEX.getTeamIndex(team.id);
-    if (teamIndex === undefined) {
-      throw new Error(`Team index not found for team ${team.id}`);
-    }
-    const game = this.INDEX.getGameForPa(plateAppearanceId);
-    if (!game) {
-      throw new Error(`Game not found for plate appearance ${plateAppearanceId}`);
-    }
-    const gameIndex = this.INDEX.getGameIndex(game.id);
-    if (gameIndex === undefined) {
-      throw new Error(`Game index not found for game ${game.id}`);
-    }
-    const paIndex = this.INDEX.getPaIndex(plateAppearanceId);
-    if (paIndex === undefined) {
-      throw new Error(`PA index not found for plate appearance ${plateAppearanceId}`);
-    }
-
-    localState.teams[Number(teamIndex)].games[Number(gameIndex)].plateAppearances.splice(
-      Number(paIndex),
-      1
-    );
-
-    this._onEdit(['teams', team.id, 'games', game.id]);
+    });
   }
 
   getAccountOptimizersList(): number[] {
@@ -1722,10 +1730,11 @@ export class GlobalState {
   }
 
   setAccountOptimizersList(newOptimizersArray: number[]): void {
-    if (this.getLocalState().account) {
-      this.getLocalState().account.optimizers = newOptimizersArray;
-      this._onEdit(['account']);
-    }
+    this._edit(() => {
+      if (this.getLocalState().account) {
+        this.getLocalState().account.optimizers = newOptimizersArray;
+      }
+    });
   }
 
   // NOT SURE THIS IS THE RIGHT PLACE FOR THESE. MOVE TO SOME OTHER UTIL?
@@ -2254,55 +2263,46 @@ export class GlobalState {
   }
 
   /**
-   * Call this after every edit.
-   * @param changes What was edited. This is only an optimization: without it the whole state gets saved. But if it's given it
-   * must include everything that was edited, or some of it won't be saved or synced.
+   * Makes a change to the local state. This is the only way to change it: the state is immutable, and changing it anywhere else is an
+   * error during development.
+   *
+   * Inside the recipe, whatever you get from getLocalState() or INDEX can be modified as if it was a regular object. All parts of the
+   * state that aren't modified stay the same objects, which is how we know what to save and sync. If the recipe throws, nothing
+   * changes. Don't return something you got from the state, because it can't be used afterwards.
    */
-  _onEdit(...changes: Change[]): void {
-    this.editCount++;
-    if (changes.length > 0) {
-      this.unsyncedChanges?.changes.push(...changes);
-      this.changesDuringSync?.push(...changes);
-    } else {
-      this.unsyncedChanges = undefined;
-      this.changesDuringSync = undefined;
+  _edit<T>(recipe: () => T): T {
+    const before = this.getLocalState();
+    if (isDraft(before)) {
+      return recipe(); // This is part of another edit
     }
+
+    const draft = createDraft(before);
+    this.LOCAL_DB_STATE_CONT.setEdited(draft);
+    let result: T;
+    try {
+      result = recipe();
+    } catch (e) {
+      this.LOCAL_DB_STATE_CONT.setEdited(before);
+      throw e;
+    }
+    const after = toPlainJson(finishDraft(draft) as TopLevelClient, before);
+    this.LOCAL_DB_STATE_CONT.setEdited(after);
+    if (after !== before) {
+      this._onEdit(findChanges(before, after));
+    }
+    return result;
+  }
+
+  /** @param changes What was edited, or undefined for everything */
+  _onEdit(changes?: Change[]): void {
+    this.editCount++;
     reRender();
     this.storage.saveDbState(
       this.getLocalState(),
       this.getAncestorState(),
-      changes.length > 0 ? { local: changes, ancestor: [] } : undefined
+      changes && { local: changes, ancestor: [] }
     );
     this.scheduleSync();
-  }
-
-  /** What's different between the local state and the ancestor, or undefined if we'd have to compare them to find out */
-  _getUnsyncedChanges(): Change[] | undefined {
-    const known = this.unsyncedChanges;
-    // Either state may have been replaced, e.g. by loading it from storage
-    return known?.local === this.getLocalState() &&
-      known.ancestor === this.getAncestorState()
-      ? known.changes
-      : undefined;
-  }
-
-  _setUnsyncedChanges(changes?: Change[]): void {
-    this.unsyncedChanges = changes && {
-      local: this.getLocalState(),
-      ancestor: this.getAncestorState(),
-      changes: [...changes],
-    };
-  }
-
-  // These return nothing, i.e. everything may have changed, if the item can't be found
-  _gameChange(gameId: string): Change[] {
-    const team = this.INDEX.getTeamForGame(gameId);
-    return team ? [['teams', team.id, 'games', gameId]] : [];
-  }
-
-  _plateAppearanceChange(paId: string): Change[] {
-    const game = this.INDEX.getGameForPa(paId);
-    return game ? this._gameChange(game.id) : [];
   }
 
   _setSyncState(newState: number, skipRender: boolean): void {

@@ -3786,6 +3786,7 @@ __metadata:
     file-saver: "npm:^2.0.5"
     happy-dom: "npm:^20.9.0"
     idb: "npm:^8.0.3"
+    immer: "npm:^11.2.26"
     jsonpointer: "npm:^5.0.1"
     lz-string: "npm:^1.5.0"
     postcss: "npm:^8.5.10"
@@ -6333,6 +6334,13 @@ __metadata:
   version: 7.0.5
   resolution: "ignore@npm:7.0.5"
   checksum: 10c0/ae00db89fe873064a093b8999fe4cc284b13ef2a178636211842cceb650b9c3e390d3339191acb145d81ed5379d2074840cf0c33a20bdbd6f32821f79eb4ad5d
+  languageName: node
+  linkType: hard
+
+"immer@npm:^11.2.26":
+  version: 11.2.26
+  resolution: "immer@npm:11.2.26"
+  checksum: 10c0/9d4d04d2ad252b18b4ad39411193ee0c37bd06858a04d201778b913bfd78942eff9bc18f7e33b6fba98f276c69f0d0f567f7be9895934ea3ed6b57c6968d9bbd
   languageName: node
   linkType: hard
 

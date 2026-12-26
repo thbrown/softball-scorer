@@ -205,4 +205,69 @@ describe('State Operations', () => {
       globalState.getPlateAppearance(plateAppearanceToEdit.id).result
     ).toEqual(newResult);
   });
+
+  describe('Editing', () => {
+    const lineupOf = (state, gameId) => state.getGame(gameId).lineup;
+    let state;
+    let edits;
+    beforeEach(() => {
+      state = new GlobalState(new StateContainer(mockData));
+      state.scheduleSync = () => {};
+      edits = [];
+      state.storage.saveDbState = (_local, _ancestor, changes) =>
+        edits.push(changes.local);
+    });
+
+    it('leaves the previous state as it was, and shares what did not change', () => {
+      const before = state.getLocalState();
+      const copy = JSON.parse(JSON.stringify(before));
+      const game = before.teams.find((t) => t.games.length > 1).games[0];
+      state.setGameLineup(game.id, []);
+      const after = state.getLocalState();
+      expect(before).toEqual(copy);
+      expect(lineupOf(state, game.id)).toEqual([]);
+      expect(after.players).toBe(before.players);
+    });
+
+    it('can not be done anywhere else', () => {
+      const [team] = state.getAllTeams();
+      expect(() => team.games.pop()).toThrow(TypeError);
+      const added = state.addTeam('New');
+      expect(() => added.games.push({})).toThrow(TypeError);
+    });
+
+    it('changes nothing if it fails', () => {
+      const before = state.getLocalState();
+      expect(() =>
+        state._edit(() => {
+          state.addTeam('New');
+          throw new Error('Nope');
+        })
+      ).toThrow('Nope');
+      expect(state.getLocalState()).toBe(before);
+      expect(edits).toEqual([]);
+      state.addTeam('Works');
+      expect(edits.length).toEqual(1);
+    });
+
+    it('can consist of several other edits', () => {
+      const { team, player } = state._edit(() => {
+        const team = state.addTeam('New');
+        const player = state.addPlayer('Sam', 'M');
+        const game = state.addGame(team.id, 'Them');
+        const pa = state.addPlateAppearance(player.id, game.id);
+        state.updatePlateAppearanceResult(pa, '1B');
+        return { team, player };
+      });
+      expect(state.getTeam(team.id).games[0].plateAppearances[0]).toMatchObject(
+        { playerId: player.id, result: '1B' }
+      );
+      expect(edits).toEqual([
+        [
+          ['teams', team.id],
+          ['players', player.id],
+        ],
+      ]);
+    });
+  });
 });
