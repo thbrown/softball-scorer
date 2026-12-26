@@ -1849,6 +1849,13 @@ __metadata:
   languageName: node
   linkType: hard
 
+"@msgpack/msgpack@npm:^3.0.0":
+  version: 3.1.3
+  resolution: "@msgpack/msgpack@npm:3.1.3"
+  checksum: 10c0/1fa9a760a58e64e121561d17977b680198ff24d83e951df3896f8639d06824f2cba20af92a19940461e0d5d6dc696bd01222bd901164759432eadd0f482d0816
+  languageName: node
+  linkType: hard
+
 "@napi-rs/wasm-runtime@npm:^1.1.3":
   version: 1.1.4
   resolution: "@napi-rs/wasm-runtime@npm:1.1.4"
@@ -3774,6 +3781,8 @@ __metadata:
     "@vitest/ui": "npm:^4.1.4"
     autoprefixer: "npm:^10.5.0"
     cross-env: "npm:^7.0.3"
+    fake-indexeddb: "npm:^6.2.9"
+    fast-json-patch: "npm:^3.1.1"
     file-saver: "npm:^2.0.5"
     happy-dom: "npm:^20.9.0"
     idb: "npm:^8.0.3"
@@ -3781,6 +3790,7 @@ __metadata:
     lz-string: "npm:^1.5.0"
     postcss: "npm:^8.5.10"
     postcss-import: "npm:^16.1.1"
+    prolly-tree-store: "npm:2.0.0-rc.2"
     react: "npm:18.2.0"
     react-dom: "npm:18.2.0"
     react-draggable: "npm:^4.4.3"
@@ -5201,6 +5211,13 @@ __metadata:
   version: 3.0.2
   resolution: "extend@npm:3.0.2"
   checksum: 10c0/73bf6e27406e80aa3e85b0d1c4fd987261e628064e170ca781125c0b635a3dabad5e05adbf07595ea0cf1e6c5396cacb214af933da7cbaf24fe75ff14818e8f9
+  languageName: node
+  linkType: hard
+
+"fake-indexeddb@npm:^6.2.9":
+  version: 6.2.9
+  resolution: "fake-indexeddb@npm:6.2.9"
+  checksum: 10c0/28b69dca08edab0f1fb1935f38f3d92e7d1639e2c0dc222a394c232c8709889e22a8308d970893f59a90c5a48964d1c68da48ec4ad3831c5fba8e8a9a185d928
   languageName: node
   linkType: hard
 
@@ -8362,6 +8379,16 @@ __metadata:
   version: 0.11.10
   resolution: "process@npm:0.11.10"
   checksum: 10c0/40c3ce4b7e6d4b8c3355479df77aeed46f81b279818ccdc500124e6a5ab882c0cc81ff7ea16384873a95a74c4570b01b120f287abbdd4c877931460eca6084b3
+  languageName: node
+  linkType: hard
+
+"prolly-tree-store@npm:2.0.0-rc.2":
+  version: 2.0.0-rc.2
+  resolution: "prolly-tree-store@npm:2.0.0-rc.2"
+  dependencies:
+    "@msgpack/msgpack": "npm:^3.0.0"
+    fast-json-patch: "npm:^3.1.1"
+  checksum: 10c0/aadf31e19deccc181106236e2840621cc746ac084690a96008e0f17d68d1908bd80362d9d79d8e9e96f74fc649e1cdbc9b738cfb6968369376be113ef5ba09ea
   languageName: node
   linkType: hard
 
