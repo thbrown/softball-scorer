@@ -4,8 +4,6 @@ import path from 'path';
 import { readdirSync } from 'fs';
 import react from '@vitejs/plugin-react';
 
-import GithubActionsReporter from 'vitest-github-actions-reporter';
-
 const absolutePathAliases: Record<string, string> = {};
 
 // The client src directory does not use relative paths (../../ syntax), so to include any files
@@ -44,7 +42,7 @@ export default defineConfig((...args) => {
       environment: 'happy-dom',
       setupFiles: ['setup.ts'],
       reporters: process.env.GITHUB_ACTIONS
-        ? new GithubActionsReporter()
+        ? ['default', 'github-actions']
         : 'default',
     },
     directory: 'test',
