@@ -341,9 +341,9 @@ const patch = function (
   if (skipOperationOnNonExistent) {
     let updatedPatch: Operation[] = [];
     for (let patchStep of patchObj) {
-      // Keep the patch only if the target's parent exists. If it doesn't, someone else deleted what's being changed (or added to)
+      // Keep the patch only if the target's parent exists. If it doesn't (or is null), someone else deleted what's being changed (or added to)
       let oneUpPath = patchStep.path.split('/').slice(0, -1).join('/');
-      if (jsonPointer.get(toPatch, oneUpPath) !== undefined) {
+      if (jsonPointer.get(toPatch, oneUpPath) != null) {
         updatedPatch.push(patchStep);
         continue;
       } else {
