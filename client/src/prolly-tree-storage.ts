@@ -16,7 +16,8 @@ import {
 } from './state-changes';
 import { LsMigrationError } from './state-errors';
 
-const { _toRFC6902, _fromRFC6902 } = SharedLib.objectMerge;
+const { _toRFC6902 } = SharedLib.objectMerge;
+const { toStored, fromStored, listToStored } = SharedLib.storedFormat;
 const TLSchemas = SharedLib.schemaValidation.TLSchemas;
 
 const DATABASE = 'softball-scorer-prolly-db';
@@ -185,7 +186,7 @@ export class ProllyTreeStorage implements StateStorage {
       SharedLib.schemaValidation.validateSchema(state[name], TLSchemas.CLIENT);
       await this.store.put(
         this.key(slot, name),
-        _toRFC6902(toPlainJson(state[name]))
+        toStored(toPlainJson(state[name]))
       );
     }
     this.knownVersion = await this.getVersion(slot);
@@ -246,7 +247,10 @@ export class ProllyTreeStorage implements StateStorage {
         // An empty list is stored differently from one with something in it
         const storedOrder = await this.read(key, pointer + '/&order');
         if (value.length === 0 || storedOrder === undefined) {
-          await update(pointer, _toRFC6902(toPlainJson(value)));
+          await update(
+            pointer,
+            listToStored(String(change[i]), toPlainJson(value))
+          );
           break;
         }
 
@@ -265,7 +269,10 @@ export class ProllyTreeStorage implements StateStorage {
         if (item === undefined || i + 2 >= change.length || !isStored) {
           await update(
             pointer,
-            item && Object.values(_toRFC6902([toPlainJson(item)]))[0]
+            item &&
+              listToStored(String(change[i]), [toPlainJson(item)])[
+                (typeof id === 'number' ? '#' : '$') + id
+              ]
           );
           break;
         }
@@ -306,14 +313,21 @@ export class ProllyTreeStorage implements StateStorage {
         return await this.getDbState();
       }
       await letPageRespond();
-      const ancestor = structuredClone(local);
-      await letPageRespond();
-      const state = {
-        local: await this.toState(local),
-        ancestor: await this.toState(
-          jsonpatch.applyPatch(ancestor, differences).newDocument
-        ),
-      };
+      let state: DbState;
+      if (differences.length === 0) {
+        // Everything is synced. Copying the result is much faster than converting and validating the same thing twice.
+        const converted = await this.toState(local);
+        state = { local: converted, ancestor: toPlainJson(converted) };
+      } else {
+        const ancestor = structuredClone(local);
+        await letPageRespond();
+        state = {
+          local: await this.toState(local),
+          ancestor: await this.toState(
+            jsonpatch.applyPatch(ancestor, differences).newDocument
+          ),
+        };
+      }
       this.knownVersion = version;
       return state;
     } catch (e) {
@@ -327,7 +341,7 @@ export class ProllyTreeStorage implements StateStorage {
   }
 
   private async toState(stored: Json): Promise<TopLevelClient> {
-    const state = _fromRFC6902(stored);
+    const state = fromStored(stored);
     await letPageRespond();
     migrateAndValidate(state);
     await letPageRespond();

@@ -276,6 +276,17 @@ describe('Prolly tree storage', () => {
     expect(local.teams.map((t) => t.name)).toContain('Newer');
   });
 
+  it('loads a synced state as two separate copies', async () => {
+    state.setAncestorState(clone(state.getLocalState()));
+    state.storage.saveDbState(state.getLocalState(), state.getAncestorState());
+    await state.storage.flush();
+    const { local, ancestor } = await loadFresh();
+    expect(ancestor).toEqual(local);
+    // An edit changes the local state in place, and has to stay different from the ancestor to be synced
+    local.teams[0].games[0].opponent = 'Edited';
+    expect(ancestor.teams[0].games[0].opponent).not.toEqual('Edited');
+  });
+
   it('never combines a local state and ancestor from different saves', async () => {
     const otherTab = new ProllyTreeStorage();
     await otherTab.initialize();

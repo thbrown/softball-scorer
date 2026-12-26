@@ -2,6 +2,7 @@ import * as commonOptimizationResults from './email-templates/common-optimizatio
 import * as commonUtils from './utils/common-utils';
 import * as idUtils from './utils/id-utils';
 import * as objectMerge from './utils/object-merge';
+import * as storedFormat from './utils/stored-format';
 import * as constants from './utils/constants';
 import * as schemaMigration from './schema/schema-migration';
 import * as schemaValidation from './schema/schema-validation';
@@ -10,6 +11,7 @@ export * as commonOptimizationResults from './email-templates/common-optimizatio
 export * as commonUtils from './utils/common-utils';
 export * as idUtils from './utils/id-utils';
 export * as objectMerge from './utils/object-merge';
+export * as storedFormat from './utils/stored-format';
 export * as constants from './utils/constants';
 export * as schemaMigration from './schema/schema-migration';
 export * as schemaValidation from './schema/schema-validation';
@@ -20,6 +22,7 @@ const exp = {
   commonUtils,
   idUtils,
   objectMerge,
+  storedFormat,
   constants,
   schemaMigration,
   schemaValidation,
