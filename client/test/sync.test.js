@@ -167,11 +167,12 @@ describe('Sync', () => {
     expectInSync();
   });
 
-  it('sends an edit of unknown size', async () => {
+  it('sends an import', async () => {
     await client.sync();
     client.addTeam('Small');
-    client.getLocalState().players[0].name = 'Imported';
-    client._onEdit();
+    const imported = clone(client.getLocalState());
+    imported.players[0].name = 'Imported';
+    client.setLocalState(imported);
     await client.sync();
     expect(server.state.players[0].name).toEqual('Imported');
     expectInSync();
@@ -192,15 +193,14 @@ describe('Sync', () => {
     expectInSync();
   });
 
-  it('sends everything after an edit of unknown size, even one made during a sync', async () => {
+  it('sends an import that was made during a sync', async () => {
     await client.sync();
     client.addTeam('Small');
     server.duringRequest = () => {
       server.duringRequest = () => {};
       const imported = clone(client.getLocalState());
       imported.players[0].name = 'Imported';
-      Object.assign(client.getLocalState(), imported);
-      client._onEdit();
+      client.setLocalState(imported);
     };
     await client.sync();
     client.addTeam('Small 2');

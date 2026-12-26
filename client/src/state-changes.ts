@@ -104,75 +104,92 @@ export function getChangedParts(
 }
 
 /**
- * Returns a deep copy of `state`, but faster: everything that's not in `changes` is taken from `base` instead of being copied.
- * objectMerge.diff skips the parts that two states share, so comparing the result to `base` is fast too.
- *
- * `base` must be the same as `state` except for `changes`, and like the result it must never be modified.
+ * Finds what's different between two versions of a state that share the parts that are the same (see GlobalState._edit). Those are
+ * skipped, so this is fast no matter how large the state is. Returns undefined if it can't tell, i.e. anything may have changed.
  */
-export function copyWithChanges(
-  state: TopLevelClient,
-  base: TopLevelClient,
-  changes: Change[]
-): TopLevelClient {
-  const copy = (value: unknown) =>
-    value === undefined ? undefined : JSON.parse(JSON.stringify(value));
+export function findChanges(
+  before: TopLevelClient,
+  after: TopLevelClient
+): Change[] | undefined {
+  const changes: Change[] = [];
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const copyItem = (
-    item: any,
-    baseItem: any,
-    list: string,
-    inside: Change[]
-  ) => {
+  const compareItems = (a: any, b: any, list: string, path: Change) => {
     const lists = LISTS[list] ?? [];
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const result: any = {};
-    for (const key of Object.keys(item)) {
-      result[key] = lists.includes(key)
-        ? copyList(
-            item[key],
-            baseItem[key],
-            key,
-            inside.filter((c) => c[0] === key)
-          )
-        : copy(item[key]);
+    for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) {
+      if (a[key] === b[key]) continue;
+      if (lists.includes(key) && a[key] && b[key]) {
+        compareLists(a[key], b[key], key, [...path, key]);
+      } else {
+        // At the top level each field is a change of its own. Everywhere else the whole item is.
+        changes.push(list === '' ? [key] : path);
+      }
     }
-    return result;
   };
 
-  // Which items there are, and their order, always comes from `items`
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const copyList = (
-    items: any,
-    baseItems: any,
-    name: string,
-    relevant: Change[]
-  ) => {
-    if (!Array.isArray(items) || !Array.isArray(baseItems)) return copy(items);
-    const baseById = new Map(baseItems.map((item) => [item.id, item]));
-    if (
-      baseById.size !== baseItems.length ||
-      new Set(items.map((item) => item.id)).size !== items.length
-    ) {
-      return copy(items); // Ids are repeated, so they don't tell us which item is which
+  const compareLists = (a: any[], b: any[], name: string, path: Change) => {
+    const removed = new Map(a.map((item) => [item.id, item]));
+    const idsAreUnique = removed.size === a.length;
+    if (!idsAreUnique || new Set(b.map((item) => item.id)).size !== b.length) {
+      throw new RepeatedIdError();
     }
-
-    const changesById = new Map<string | number, Change[]>();
-    for (const [, id, ...rest] of relevant) {
-      if (id === undefined) continue; // Only the order changed
-      const inside = changesById.get(id);
-      if (inside) inside.push(rest);
-      else changesById.set(id, [rest]);
+    for (const item of b) {
+      const old = removed.get(item.id);
+      removed.delete(item.id);
+      if (!old) changes.push([...path, item.id]);
+      else if (old !== item) compareItems(old, item, name, [...path, item.id]);
     }
-    return items.map((item) => {
-      const baseItem = baseById.get(item.id);
-      const inside = changesById.get(item.id);
-      if (!baseItem || inside?.some((c) => c.length === 0)) return copy(item);
-      return inside ? copyItem(item, baseItem, name, inside) : baseItem;
-    });
+    for (const id of removed.keys()) changes.push([...path, id]);
+    if (a.length === b.length && b.some((item, i) => item.id !== a[i].id)) {
+      changes.push(path); // The order
+    }
   };
 
-  return copyItem(state, base, '', changes);
+  try {
+    compareItems(before, after, '', []);
+  } catch (e) {
+    if (e instanceof RepeatedIdError) return undefined;
+    throw e;
+  }
+  return changes;
+}
+
+class RepeatedIdError extends Error {}
+
+/**
+ * Returns what's left of `value` after converting it to JSON and back, i.e. without undefined fields. The server never sees those, so
+ * having them would make our checksum different.
+ *
+ * Only looks at what's different from `known`, and returns the same objects where there's nothing to convert.
+ */
+export function toPlainJson<T>(value: T, known?: unknown): T {
+  if (value === undefined || (typeof value === 'number' && !isFinite(value))) {
+    return null as T;
+  }
+  if (value === known || value === null || typeof value !== 'object') {
+    return value;
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const old: any = known !== null && typeof known === 'object' ? known : {};
+  if (Array.isArray(value)) {
+    // Adding or removing something moves everything after it
+    const knownItems = new Set(Array.isArray(known) ? known : []);
+    const result = value.map((item, i) =>
+      item !== undefined && knownItems.has(item)
+        ? item
+        : toPlainJson(item, old[i])
+    );
+    return result.some((item, i) => item !== value[i]) ? (result as T) : value;
+  }
+  const entries = Object.entries(value)
+    .filter(([, v]) => v !== undefined)
+    .map(([key, v]) => [key, toPlainJson(v, old[key])] as const);
+  const isSame =
+    entries.length === Object.keys(value).length &&
+    entries.every(([key, v]) => v === value[key as keyof T]);
+  return isSame ? value : (Object.fromEntries(entries) as T);
 }
 
 /**

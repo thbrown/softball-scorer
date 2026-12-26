@@ -1,3 +1,4 @@
+import { current, isDraft } from 'immer';
 import * as JsonPointer from 'jsonpointer';
 import { findLastIndex } from './utils/functions';
 import StateContainer from './state-container';
@@ -170,6 +171,22 @@ export default class StateIndex {
     }
     // TODO: we can pass an index into "findLastIndex" when rebuilding the entire index to improve re-build perf
 
+    // Reading everything through a draft (see GlobalState._edit) is slow, so use a regular copy of what it looks like now
+    const liveContainer = this.stateContainer;
+    const state = liveContainer.get();
+    if (isDraft(state)) {
+      this.stateContainer = new StateContainer(current(state));
+    }
+    try {
+      this._indexEverything();
+    } finally {
+      this.stateContainer = liveContainer;
+    }
+
+    console.log('REBUILDING TOOK', Date.now() - startTime, 'ms');
+  }
+
+  private _indexEverything(): void {
     // Index team tree
     for (const team of this.stateContainer.get().teams) {
       this.addTeam(team.id);
@@ -195,8 +212,6 @@ export default class StateIndex {
     for (const player of this.stateContainer.get().players) {
       this.addPlayer(player.id);
     }
-
-    console.log('REBUILDING TOOK', Date.now() - startTime, 'ms');
   }
 
   // =============== | ADDERS | ===================
