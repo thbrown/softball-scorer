@@ -3,8 +3,6 @@ import path from 'path';
 import { readdirSync } from 'fs';
 import react from '@vitejs/plugin-react';
 
-import GithubActionsReporter from 'vitest-github-actions-reporter';
-
 const absolutePathAliases: Record<string, string> = {};
 
 export default defineConfig((...args) => {
@@ -33,7 +31,7 @@ export default defineConfig((...args) => {
       environment: 'happy-dom',
       setupFiles: ['test/setup.ts'],
       reporters: process.env.GITHUB_ACTIONS
-        ? new GithubActionsReporter()
+        ? ['default', 'github-actions']
         : 'default',
       coverage: {
         provider: 'v8',
