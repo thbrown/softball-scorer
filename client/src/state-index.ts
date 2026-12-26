@@ -47,12 +47,8 @@ export default class StateIndex {
   private stateContainer: StateContainer;
   private teamLookup: LookupMap;
   private gameLookup: LookupMap;
-  private gameTeamLookup: LookupMap;
   private paLookup: LookupMap;
   private paLookupTwo: LookupMap;
-  private paGameLookup: LookupMap;
-  private paTeamLookup: LookupMap;
-  private paOptimizationLookup: LookupMap;
   private playerLookup: LookupMap;
   private optimizationLookup: LookupMap;
 
@@ -60,12 +56,8 @@ export default class StateIndex {
     this.stateContainer = stateContainer;
     this.teamLookup = {};
     this.gameLookup = {};
-    this.gameTeamLookup = {};
     this.paLookup = {};
     this.paLookupTwo = {};
-    this.paGameLookup = {};
-    this.paTeamLookup = {};
-    this.paOptimizationLookup = {};
     this.playerLookup = {};
     this.optimizationLookup = {};
     this._buildIndex();
@@ -90,7 +82,6 @@ export default class StateIndex {
   private _getFromIndex<T extends { id: string }>(
     id: string,
     index: LookupMap,
-    validationIndex?: LookupMap,
     secondTry?: boolean
   ): IndexResult<T> | undefined {
     if (id === undefined) {
@@ -105,13 +96,7 @@ export default class StateIndex {
         : JsonPointer.get(this.stateContainer.get(), index[id]);
     //console.log('result', JSON.stringify(result)?.substring(0, 30));
 
-    const expectedResultId =
-      result && validationIndex
-        ? JsonPointer.get(this.stateContainer.get(), validationIndex[result.id])
-            ?.id
-        : id;
-
-    if (result === undefined || result.id !== expectedResultId) {
+    if (result === undefined || result.id !== id) {
       if (secondTry === true) {
         return undefined;
       } else {
@@ -134,7 +119,7 @@ export default class StateIndex {
         }
 
         this._buildIndex(index[id]);
-        return this._getFromIndex<T>(id, index, validationIndex, true);
+        return this._getFromIndex<T>(id, index, true);
       }
     } else {
       if (secondTry) {
@@ -142,6 +127,17 @@ export default class StateIndex {
       }
       return { value: result, jsonPointer };
     }
+  }
+
+  /** Returns the item of a list (e.g. the team) that something is inside of, given where that something is */
+  private _getAncestor<T>(
+    pointer: JsonPointerString | undefined,
+    list: string
+  ): T | undefined {
+    if (pointer === undefined) return undefined;
+    const path = StateIndex._splitJsonPointer(pointer); // e.g. /teams/1/games/2
+    const ancestor = path.slice(0, path.indexOf(list) + 2).join('/');
+    return JsonPointer.get(this.stateContainer.get(), ancestor);
   }
 
   private _buildIndex(location?: JsonPointerString): void {
@@ -238,16 +234,11 @@ export default class StateIndex {
       'games',
       findLastIndex(team.games, (v) => v.id === gameId)
     );
-    this.gameTeamLookup[gameId] = this.teamLookup[teamId];
   }
 
   addPlateAppearance(paId: string, teamId: string, gameId: string): void {
     const game = this.getGame(gameId);
     if (!game) throw new Error(`Game not found in index: ${gameId}`);
-    const gamePointer = this._getGame(gameId);
-    if (!gamePointer) throw new Error(`Game pointer not found in index: ${gameId}`);
-    const teamPointer = this._getTeam(teamId);
-    if (!teamPointer) throw new Error(`Team pointer not found in index: ${teamId}`);
     this.paLookup[paId] = StateIndex._buildJsonPointer(
       'teams',
       this.getTeamIndex(teamId),
@@ -256,8 +247,6 @@ export default class StateIndex {
       'plateAppearances',
       findLastIndex(game.plateAppearances, (v) => v.id === paId)
     );
-    this.paGameLookup[paId] = gamePointer;
-    this.paTeamLookup[paId] = teamPointer;
   }
 
   addOptimization(optimizationId: string): void {
@@ -272,11 +261,6 @@ export default class StateIndex {
   }
 
   addPaToOptimization(paId: string, playerId: string, optimizationId: string): void {
-    // Lookup a optimization given a PA
-    this.paOptimizationLookup[paId] = StateIndex._buildJsonPointer(
-      'optimizations',
-      this.getOptimizationIndex(optimizationId)
-    );
     // Look up a particular pa that lives in an override
     const optimization = this.getOptimization(optimizationId);
     if (!optimization) throw new Error(`Optimization not found in index: ${optimizationId}`);
@@ -322,7 +306,7 @@ export default class StateIndex {
   getTeamForGame(gameId: GameId): Team | undefined;
   getTeamForGame(gameId: string): Team | undefined;
   getTeamForGame(gameId: string): Team | undefined {
-    return this._getFromIndex<Team>(gameId, this.gameTeamLookup, this.teamLookup)?.value;
+    return this._getAncestor<Team>(this._getGame(gameId), 'teams');
   }
 
   getPa(paId: PlateAppearanceId): PlateAppearance | undefined;
@@ -340,19 +324,22 @@ export default class StateIndex {
   getTeamForPa(paId: PlateAppearanceId): Team | undefined;
   getTeamForPa(paId: string): Team | undefined;
   getTeamForPa(paId: string): Team | undefined {
-    return this._getFromIndex<Team>(paId, this.paTeamLookup, this.teamLookup)?.value;
+    return this._getAncestor<Team>(this._getPa(paId), 'teams');
   }
 
   getGameForPa(paId: PlateAppearanceId): Game | undefined;
   getGameForPa(paId: string): Game | undefined;
   getGameForPa(paId: string): Game | undefined {
-    return this._getFromIndex<Game>(paId, this.paGameLookup, this.gameLookup)?.value;
+    return this._getAncestor<Game>(this._getPa(paId), 'games');
   }
 
   getOptimizationForPa(paId: PlateAppearanceId): Optimization | undefined;
   getOptimizationForPa(paId: string): Optimization | undefined;
   getOptimizationForPa(paId: string): Optimization | undefined {
-    return this._getFromIndex<Optimization>(paId, this.paOptimizationLookup, this.optimizationLookup)?.value;
+    return this._getAncestor<Optimization>(
+      this._getPaFromOptimization(paId),
+      'optimizations'
+    );
   }
 
   // =============== | INDEX GETTERS | ==================
@@ -411,10 +398,6 @@ export default class StateIndex {
     return this._getFromIndex<Game>(gameId, this.gameLookup)?.jsonPointer;
   }
 
-  private _getTeamForGame(gameId: string): Team | undefined {
-    return this._getFromIndex<Team>(gameId, this.gameTeamLookup, this.teamLookup)?.value;
-  }
-
   private _getPa(paId: string): JsonPointerString | undefined {
     return this._getFromIndex<PlateAppearance>(paId, this.paLookup)
       ?.jsonPointer;
@@ -422,17 +405,5 @@ export default class StateIndex {
 
   private _getPaFromOptimization(paId: string): JsonPointerString | undefined {
     return this._getFromIndex<PlateAppearance>(paId, this.paLookupTwo)?.jsonPointer;
-  }
-
-  private _getTeamForPa(paId: string): JsonPointerString | undefined {
-    return this._getFromIndex<Team>(paId, this.paTeamLookup, this.teamLookup)?.jsonPointer;
-  }
-
-  private _getGameForPa(paId: string): JsonPointerString | undefined {
-    return this._getFromIndex<Game>(paId, this.paGameLookup, this.gameLookup)?.jsonPointer;
-  }
-
-  private _getOptimizationForPa(paId: string): JsonPointerString | undefined {
-    return this._getFromIndex<Optimization>(paId, this.paOptimizationLookup, this.optimizationLookup)?.jsonPointer;
   }
 }
