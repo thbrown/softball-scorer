@@ -121,10 +121,9 @@ const useAccountFormat = async (database: any, location?: string) => {
   const { default: AccountStorage, withAccountStorage } =
     await import('./account-storage');
   const { openAdapter } = await import('./account-locations');
-  return withAccountStorage(
-    database,
-    new AccountStorage(openAdapter(location))
-  );
+  const accounts = new AccountStorage(openAdapter(location));
+  accounts.startCleaningUp();
+  return withAccountStorage(database, accounts);
 };
 
 /**

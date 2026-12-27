@@ -27,5 +27,6 @@
     "skipLibCheck": true // https://github.com/vitejs/vite/issues/15714
   },
   "references": [],
-  "include": ["src/**/*", "test/**/*"]
+  "include": ["src/**/*", "test/**/*"],
+  "exclude": ["test/tree-sync.test.js"] // Imports server code, which has its own config
 }
