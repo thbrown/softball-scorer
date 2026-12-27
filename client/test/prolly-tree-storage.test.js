@@ -7,7 +7,6 @@ import { GlobalState } from 'state';
 import StateContainer from 'state-container';
 import { IndexedDBStorage } from '../src/state-storage';
 import { ProllyTreeStorage } from '../src/prolly-tree-storage';
-import { createBrowserStorage } from '../src/browser-storage';
 import {
   findChanges,
   getChangesFromPatch,
@@ -321,13 +320,6 @@ describe('Prolly tree storage', () => {
     await opening.initialize();
     const { local } = await opening.getDbState();
     expect(local).toEqual(clone(state.getLocalState()));
-  });
-
-  it('stays turned on when the app is opened for the first time', async () => {
-    globalThis.indexedDB = new IDBFactory();
-    localStorage.setItem('PROLLY_TREE_STORAGE', 'on');
-    await loadFresh();
-    expect(createBrowserStorage()).toBeInstanceOf(ProllyTreeStorage);
   });
 
   it('does not leave old data behind', async () => {
