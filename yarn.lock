@@ -3893,7 +3893,7 @@ __metadata:
     lz-string: "npm:^1.5.0"
     postcss: "npm:^8.5.10"
     postcss-import: "npm:^16.1.1"
-    prolly-tree-store: "npm:2.0.0-rc.2"
+    prolly-tree-store: "npm:2.0.0-rc.3"
     react: "npm:18.2.0"
     react-dom: "npm:18.2.0"
     react-draggable: "npm:^4.4.3"
@@ -8517,13 +8517,13 @@ __metadata:
   languageName: node
   linkType: hard
 
-"prolly-tree-store@npm:2.0.0-rc.2":
-  version: 2.0.0-rc.2
-  resolution: "prolly-tree-store@npm:2.0.0-rc.2"
+"prolly-tree-store@npm:2.0.0-rc.3":
+  version: 2.0.0-rc.3
+  resolution: "prolly-tree-store@npm:2.0.0-rc.3"
   dependencies:
     "@msgpack/msgpack": "npm:^3.0.0"
     fast-json-patch: "npm:^3.1.1"
-  checksum: 10c0/aadf31e19deccc181106236e2840621cc746ac084690a96008e0f17d68d1908bd80362d9d79d8e9e96f74fc649e1cdbc9b738cfb6968369376be113ef5ba09ea
+  checksum: 10c0/0cf572a4a48426e5d8ddac43f55fac3f32ccb7f1c9a2785d19f8041216144e44ef384a68d3fb84c46e2f952a65703a47461b66f6db26a0af1f9ac62d6fee3cf8
   languageName: node
   linkType: hard
 
@@ -9464,6 +9464,7 @@ __metadata:
     passport: "npm:^0.7.0"
     passport-local: "npm:^1.0.0"
     process: "npm:^0.11.10"
+    prolly-tree-store: "npm:2.0.0-rc.3"
     redis: "npm:^5.12.1"
     shared-lib: "npm:1.0.0"
     strip-json-comments: "npm:^5.0.3"
