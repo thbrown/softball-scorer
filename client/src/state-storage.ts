@@ -140,7 +140,15 @@ export class LocalStorageStorage implements StateStorage {
   }
 
   clearStorage(): void {
-    localStorage.clear();
+    // Not everything, since settings are kept here too (see browser-storage.ts)
+    for (const key of [
+      SCHEMA_VERSION,
+      LOCAL_DB_STATE,
+      ANCESTOR_DB_STATE,
+      APPLICATION_STATE,
+    ]) {
+      localStorage.removeItem(key);
+    }
   }
 
   flush(): Promise<void> {
