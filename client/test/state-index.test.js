@@ -1,4 +1,4 @@
-import { it, describe, expect } from 'vitest';
+import { it, describe, expect, beforeEach } from 'vitest';
 import { GlobalState } from 'state';
 import mockData from './mock.json';
 import StateIndex from 'state-index';
@@ -80,5 +80,35 @@ describe('Does the StateIndex class work', () => {
     expect(stateIndex.getPaFromOptimization('3RLrHvbYmi4QT5')).not.toEqual(
       undefined
     );
+  });
+
+  describe('Finds the right team for a game after teams were moved', () => {
+    let state, team, game;
+    beforeEach(() => {
+      state = new GlobalState(new StateContainer(mockData));
+      state.scheduleSync = () => {};
+      team = state.addTeam('Last');
+      game = state.addGame(team.id, 'Opponent');
+      state.setGameLineup(game.id, ['a', 'b']);
+    });
+
+    it('because another one was deleted and a new one took its place', () => {
+      state.removeTeam(state.getAllTeams()[0].id);
+      const newTeam = state.addTeam('New');
+      const newGame = state.addGame(newTeam.id, 'Other');
+      expect(state.INDEX.getTeamForGame(game.id).id).toEqual(team.id);
+
+      state.setGameLineup(game.id, []);
+      expect(state.getGame(game.id).lineup).toEqual([]);
+      expect(state.getGame(newGame.id).lineup).toEqual(newGame.lineup);
+    });
+
+    it('by a sync that received a new one', () => {
+      const received = JSON.parse(JSON.stringify(state.getLocalState()));
+      received.teams[0] = received.teams.pop();
+      received.teams.push({ id: 'new', name: 'New', games: [] });
+      state.setLocalStateNoSideEffects(received);
+      expect(state.INDEX.getTeamForGame(game.id).id).toEqual(team.id);
+    });
   });
 });
