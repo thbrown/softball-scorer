@@ -8,6 +8,10 @@ import StateContainer from 'state-container';
 import { IndexedDBStorage } from '../src/state-storage';
 import { ProllyTreeStorage } from '../src/prolly-tree-storage';
 import {
+  createBrowserStorage,
+  isProllyTreeStorageEnabled,
+} from '../src/browser-storage';
+import {
   findChanges,
   getChangesFromPatch,
   toPlainJson,
@@ -432,6 +436,50 @@ describe('Prolly tree storage', () => {
     state.storage.clearStorage();
     await state.storage.flush();
     expect(await loadFresh()).toBeUndefined();
+  });
+});
+
+describe('The setting that turns it on', () => {
+  const openUrl = (search) => vi.stubGlobal('location', { search });
+
+  beforeEach(() => {
+    globalThis.indexedDB = new IDBFactory();
+    localStorage.clear();
+    openUrl('?prollyTreeStorage=on');
+  });
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('is remembered by a browser that has never opened the app', async () => {
+    await createBrowserStorage().initialize();
+    openUrl('');
+    expect(isProllyTreeStorageEnabled()).toEqual(true);
+  });
+
+  it('is remembered after logging out', async () => {
+    const storage = createBrowserStorage();
+    expect(storage).toBeInstanceOf(ProllyTreeStorage);
+    await storage.initialize();
+    storage.saveDbState(clone(mockData), clone(mockData));
+    await storage.flush();
+    storage.clearStorage();
+    await storage.flush();
+    openUrl('');
+
+    const reopened = createBrowserStorage();
+    await reopened.initialize();
+    expect(await reopened.getDbState()).toBeUndefined();
+    expect(isProllyTreeStorageEnabled()).toEqual(true);
+  });
+
+  it('is kept when old data is deleted from localStorage', async () => {
+    localStorage.setItem('SCHEMA_VERSION', '1');
+    localStorage.setItem('LOCAL_DB_STATE', '{}');
+    await createBrowserStorage().initialize();
+    expect(localStorage.getItem('SCHEMA_VERSION')).toBeNull();
+    expect(localStorage.getItem('LOCAL_DB_STATE')).toBeNull();
+    openUrl('');
+    expect(isProllyTreeStorageEnabled()).toEqual(true);
   });
 });
 
