@@ -87,6 +87,9 @@ export default class CardSignup extends React.Component<Record<string, never>> {
         }
         getGlobalState().setActiveUser(email.value);
 
+        // Uploads what was entered before signing up. It's also how the app finds out that it's logged in.
+        await getGlobalState().sync();
+
         dialog.show_notification(
           <div>
             Thank you for creating an account on Softball.app! You have been
