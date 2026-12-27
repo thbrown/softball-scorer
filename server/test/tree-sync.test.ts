@@ -2,6 +2,7 @@ import { test, describe, beforeEach, afterEach, expect } from 'vitest';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { MemoryStorageAdapter, ProllyTreeStore } from 'prolly-tree-store';
 import SharedLib from 'shared-lib';
 import AccountStorage, { withAccountStorage } from '../src/account-storage';
 import DatabaseCallsFileSystem from '../src/database-calls-file-system';
@@ -41,8 +42,12 @@ beforeEach(async () => {
 });
 afterEach(() => fs.rmSync(directory, { recursive: true }));
 
+/** What the browser's root hash would be */
 const getHash = async (state: any) =>
-  await accounts.store.put('test/state' as any, toStored(state));
+  await new ProllyTreeStore({ adapter: new MemoryStorageAdapter() }).put(
+    ProllyTreeStore.asKey('state'),
+    toStored(state)
+  );
 const getServerState = async () => await database.getClientState(accountId);
 
 /** Does what the browser does */
@@ -126,7 +131,7 @@ const measure = async (run: () => Promise<unknown>) => {
   return counts;
 };
 
-describe('Tree sync', () => {
+describe('Tree sync', { timeout: 60000 }, () => {
   test('downloads the account the first time, and nothing after that', async () => {
     const device = new Device('a');
     await device.sync();
@@ -207,7 +212,7 @@ describe('Tree sync', () => {
       expect(device.local).toEqual(await getServerState());
       expect(device.corrections).toEqual(0); // They only cost time, but they shouldn't be needed for normal edits
     }
-  }, 60000);
+  });
 
   test('only sends what changed, also after a response got lost', async () => {
     const [a, b] = [new Device('a'), new Device('b')];
@@ -373,7 +378,8 @@ describe('Tree sync', () => {
     expect(sent.writes).toBeLessThan(10);
     const received = await measure(() => b.sync());
     expect(b.local).toEqual(a.local);
-    console.log(total, sent, received);
+    expect(sent.bytes).toBeLessThan(total);
+    expect(received.writes).toBeLessThan(3);
   });
 
   test('does not let clients change what only the server may change, or save something invalid', async () => {

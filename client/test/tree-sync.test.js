@@ -22,7 +22,7 @@ vi.mock('../../server/src/logger', () => ({
 const clone = (v) => JSON.parse(JSON.stringify(v));
 
 /** These use the real server code, except for what's between it and the network */
-describe('Syncing by root hash', () => {
+describe('Syncing by root hash', { timeout: 60000 }, () => {
   let directory, server, accountId, requests, onRequest, onResponse;
 
   const send = async (client, url, json) => {
@@ -172,7 +172,7 @@ describe('Syncing by root hash', () => {
     }
     for (const client of clients) await expectInSync(client);
     expect(downloads()).toHaveLength(clients.length);
-  }, 60000);
+  });
 
   it('goes back to what the server has if it did not accept an edit', async () => {
     const client = await openApp('a');
