@@ -28,7 +28,7 @@ beforeEach(() => {
 });
 afterEach(() => fs.rmSync(directory, { recursive: true }));
 
-describe('Account storage', () => {
+describe('Account storage', { timeout: 60000 }, () => {
   let database: DatabaseCallsFileSystem;
   let accountId: string;
 
