@@ -1,5 +1,6 @@
 import network, { type NetworkResponse } from 'network';
 import { createDraft, finishDraft, isDraft } from 'immer';
+import type { Operation } from 'fast-json-patch';
 import SharedLib from 'shared-lib';
 import results, { type PlateAppearanceResult } from 'plate-appearance-results';
 import {
@@ -22,6 +23,11 @@ import {
   type Change,
 } from './state-changes';
 
+import {
+  getTreeChanges,
+  syncTree,
+  TreeSyncUnavailableError,
+} from './tree-sync';
 import dialog from 'dialog';
 import {
   InMemoryStorage,
@@ -104,6 +110,15 @@ const decoratePlateAppearance = (pa: PlateAppearance, game?: Game) => ({
   date: game?.date,
 });
 
+interface SyncResult {
+  /** The new ancestor, or undefined if that's just what we sent */
+  ancestor?: TopLevelClient;
+  /** What the server sent. Undefined if that's everything. */
+  received?: Operation[];
+  /** What the root hash of the new ancestor should be, if that's how we synced */
+  hash?: string;
+}
+
 export interface StatsObject {
   id?: string;
   name?: string;
@@ -176,6 +191,7 @@ export class GlobalState {
   storage: StateStorage;
   initialLoad: Promise<void>; // Syncs wait for this
   isLoaded: boolean;
+  canSyncTree = true; // Until we find out that the server doesn't support it
   editCount: number;
   maxUploadSize: number;
 
@@ -311,7 +327,7 @@ export class GlobalState {
       // This is what we're syncing. The user can keep editing, which makes a new state and leaves this one as it is.
       const localState = this.getLocalState();
       const ancestorState = this.getAncestorState();
-      const { replaceCount } = this.LOCAL_DB_STATE_CONT;
+      let { replaceCount } = this.LOCAL_DB_STATE_CONT;
       let stateToSync = localState;
 
       // Get the patch ready to send to the server
@@ -337,183 +353,56 @@ export class GlobalState {
         );
       }
       await letPageRespond();
-      const checksum = await SharedLib.commonUtils.getHashWithPauses(
-        stateToSync,
-        letPageRespond
-      );
-      const body = {
-        checksum,
-        patch,
-        type: fullSync ? 'full' : 'any',
-      };
-
-      // Ship it
-      //console.log(this.getAncestorState(), localState);
       console.log('[SYNC] Syncing...');
-      const response = await this.requestAuth(
-        'POST',
-        'server/sync',
-        JSON.stringify(body),
-        undefined,
-        SYNC_TIMEOUT_MS
-      );
+      const isTreeSync = !!this.storage.getAncestorHash && this.canSyncTree;
+      const ancestorHash =
+        isTreeSync && !fullSync
+          ? await this.storage.getAncestorHash!(ancestorState)
+          : null;
+      const result: SyncResult = isTreeSync
+        ? await syncTree(this._sendTreeRequest, ancestorState, ancestorHash, patch)
+        : await this._syncRegularly(stateToSync, patch, fullSync);
 
-      if (response.status === 200) {
-        const serverState = response.body as { base?: TopLevelClient; patch?: unknown[]; checksum: string };
+      // The local state was swapped out while we were syncing (e.g. re-loaded from storage when the window regained focus).
+      // This response is for the old one. Applying it would overwrite any edits that only the new one has, so start over.
+      // There must be no pauses between checking this and applying the response.
+      const wasReplaced = () =>
+        this.LOCAL_DB_STATE_CONT.replaceCount !== replaceCount;
+      if (wasReplaced()) return await this._retrySync(200, fullSync);
+      this._applySyncResult(stateToSync, patch, result);
+      ({ replaceCount } = this.LOCAL_DB_STATE_CONT); // We just did that ourselves
 
-        // The local state was swapped out while we were syncing (e.g. re-loaded from storage when the window regained focus).
-        // This response is for the old one. Applying it would overwrite any edits that only the new one has, so start over.
-        if (this.LOCAL_DB_STATE_CONT.replaceCount !== replaceCount) {
-          return await this._retrySync(response.status, fullSync);
+      if (isTreeSync && !(await this._isAncestorSavedAs(result.hash))) {
+        if (wasReplaced()) return await this._retrySync(200, fullSync);
+        if (result.ancestor) {
+          console.warn('[SYNC] Root hash is different after applying updates');
+          if (fullSync) this.canSyncTree = false;
+          throw new Error('-2');
         }
-
-        // Usually the server has nothing new for us. Then what we sent is the new ancestor, and the local state is already
-        // correct, including any edits made during the request. This skips several passes over the whole state.
-        const serverHasNoUpdates =
-          !serverState.base &&
-          !serverState.patch &&
-          serverState.checksum === checksum;
-        if (serverHasNoUpdates) {
-          console.log('[SYNC] Sync was successful! No updates from server');
-          this.setAncestorState(stateToSync);
-          reRender();
-          this._saveAfterSync(patch);
-          return await this._finishSyncOrContinue(response.status, isPartial);
-        }
-
-        // Update the ancestor if updates were received from the server
-        let tempAncestor: TopLevelClient | undefined = undefined;
-        if (serverState.base) {
-          // The entire state was sent, we can just save it directly
-          tempAncestor = serverState.base;
-        } else if (serverState.patch) {
-          // Patch was sent, apply the patch to the local state
-          console.log(`[SYNC] Applying patch (${serverState.patch.length})`);
-
-          // The local state with the server updates is the new ancestor
-          tempAncestor = SharedLib.objectMerge.patch(
-            stateToSync,
-            serverState.patch as any
-          );
-        } else {
-          console.log('[SYNC] No updates received from server');
-          tempAncestor = stateToSync;
-        }
-
-        // TODO: we want to always set the local state before the ancestor state to avoid deletion on partial execution.
-        // TODO: Maybe we want partial sync to fail when updating objects that don't exist. Then for full sync we can merge the whole client state in.
-
-        // Verify that the ancestor state (after updates) has the same hash as the server state
-        const ancestorHash = await SharedLib.commonUtils.getHashWithPauses(
-          tempAncestor,
-          letPageRespond
-        );
-
-        console.log(
-          '[SYNC] CLIENT: ',
+        console.log('[SYNC] The server changed something that we sent');
+        const changes = await getTreeChanges(
+          this._sendTreeRequest,
+          ancestorState,
           ancestorHash,
-          ' SERVER: ',
-          serverState.checksum
+          result.hash!
         );
-
-        if (ancestorHash !== serverState.checksum) {
-          if (fullSync) {
-            // Something went wrong after trying a full sync, we probably can't do anything about it!
-            // serverState.base should have contained a verbatim copy of what the server has, so this is weird.
-            console.log(
-              '[SYNC] Yikes! Something went wrong while attempting full sync'
-            );
-            console.log(
-              'Client calculated',
-              SharedLib.commonUtils.getHash(ancestorHash),
-              'Server has',
-              SharedLib.commonUtils.getHash(serverState.base)
-            );
-
-            console.log(JSON.stringify(ancestorHash, null, 2));
-            console.log(SharedLib.commonUtils.getObjectString(ancestorHash));
-            throw new Error('-3');
-          } else {
-            // Something went wrong with the patch-based sync, perhaps the server's cached data was incorrect
-            // We should be able to repeat the request with type "full" so we'll get the whole state back, not just the patches
-            console.warn(
-              '[SYNC] Something went wrong while attempting patch sync'
-            );
-            console.warn(
-              SharedLib.commonUtils.getHash(this.getLocalState()),
-              serverState.checksum
-            );
-
-            console.warn(
-              SharedLib.commonUtils.getObjectString(
-                JSON.stringify(this.getLocalState(), null, 2)
-              )
-            );
-
-            console.warn(
-              SharedLib.commonUtils.insertNewlines(
-                SharedLib.commonUtils.getObjectString(this.getLocalState())
-              )
-            );
-            throw new Error('-2');
-          }
-        } else {
-          console.log(
-            '[SYNC] Sync was successful! (client and server checksums match)'
-          );
+        if (wasReplaced()) return await this._retrySync(200, fullSync);
+        this._applySyncResult(stateToSync, patch, changes);
+        if (!(await this._isAncestorSavedAs(changes.hash))) {
+          throw new Error('-2');
         }
-
-        // Hashing gave the user another chance to do something. There must be no more pauses from here on.
-        if (this.LOCAL_DB_STATE_CONT.replaceCount !== replaceCount) {
-          return await this._retrySync(response.status, fullSync);
-        }
-
-        // Gather any changes that were made locally since we made the copy
-        const localChangesDuringRequest = SharedLib.objectMerge.diff(
-          stateToSync,
-          this.getLocalState()
-        );
-
-        console.log('[SYNC] Local changes', localChangesDuringRequest);
-
-        // Apply them to the new local state
-        const newLocalState =
-          localChangesDuringRequest.length > 0
-            ? SharedLib.objectMerge.patch(
-                tempAncestor,
-                localChangesDuringRequest,
-                true
-              )
-            : tempAncestor;
-
-        // Set local state to the ancestor state (w/ localChangesDuringRequest applied)
-        this.setLocalStateNoSideEffects(newLocalState);
-
-        // Now set the ancestor, it's important to do this last as having an updated ancestor but not an updated local state would cause
-        // a patch with deletions possibly resulting in data loss.
-        if (tempAncestor) {
-          this.setAncestorState(tempAncestor);
-        }
-
-        reRender();
-
-        // Write the most updated data to local storage
-        this._saveAfterSync(
-          serverState.base
-            ? undefined
-            : // eslint-disable-next-line @typescript-eslint/no-explicit-any
-              [...patch, ...((serverState.patch as any) ?? [])]
-        );
-      } else {
-        throw new Error(String(response.status));
       }
 
-      return await this._finishSyncOrContinue(response.status, isPartial);
+      return await this._finishSyncOrContinue(200, isPartial);
     } catch (err) {
       // We might be able to re-try some problems, like if the network is temporarily out
       this._setSyncState(SYNC_STATUS_ENUM.PENDING, false); // Assume re-try
       const errorMessage = err instanceof Error ? err.message : String(err);
-      if (
+      if (err instanceof TreeSyncUnavailableError) {
+        console.log('[SYNC] Server does not support syncing by root hash');
+        this.canSyncTree = false;
+        return await this.sync(fullSync);
+      } else if (
         (+errorMessage === -1 && !this.isOnline()) ||
         +errorMessage === 403 ||
         +errorMessage === 401 ||
@@ -569,6 +458,187 @@ export class GlobalState {
       }
       return +errorMessage;
     }
+  }
+
+  /** Syncs by exchanging a checksum of the whole state. Works with any server, and any kind of storage. */
+  async _syncRegularly(
+    stateToSync: TopLevelClient,
+    patch: Operation[],
+    fullSync?: boolean
+  ): Promise<SyncResult> {
+    const checksum = await SharedLib.commonUtils.getHashWithPauses(
+      stateToSync,
+      letPageRespond
+    );
+    const response = await this.requestAuth(
+      'POST',
+      'server/sync',
+      JSON.stringify({ checksum, patch, type: fullSync ? 'full' : 'any' }),
+      undefined,
+      SYNC_TIMEOUT_MS
+    );
+    if (response.status !== 200) {
+      throw new Error(String(response.status));
+    }
+    const serverState = response.body as {
+      base?: TopLevelClient;
+      patch?: Operation[];
+      checksum: string;
+    };
+
+    // Usually the server has nothing new for us. This skips several passes over the whole state.
+    const serverHasNoUpdates =
+      !serverState.base &&
+      !serverState.patch &&
+      serverState.checksum === checksum;
+    if (serverHasNoUpdates) {
+      return {};
+    }
+
+    // Update the ancestor if updates were received from the server
+    let tempAncestor: TopLevelClient | undefined = undefined;
+    if (serverState.base) {
+      // The entire state was sent, we can just save it directly
+      tempAncestor = serverState.base;
+    } else if (serverState.patch) {
+      // Patch was sent, apply the patch to the local state
+      console.log(`[SYNC] Applying patch (${serverState.patch.length})`);
+
+      // The local state with the server updates is the new ancestor
+      tempAncestor = SharedLib.objectMerge.patch(
+        stateToSync,
+        serverState.patch as any
+      );
+    } else {
+      console.log('[SYNC] No updates received from server');
+      tempAncestor = stateToSync;
+    }
+
+    // TODO: we want to always set the local state before the ancestor state to avoid deletion on partial execution.
+    // TODO: Maybe we want partial sync to fail when updating objects that don't exist. Then for full sync we can merge the whole client state in.
+
+    // Verify that the ancestor state (after updates) has the same hash as the server state
+    const ancestorHash = await SharedLib.commonUtils.getHashWithPauses(
+      tempAncestor,
+      letPageRespond
+    );
+
+    console.log(
+      '[SYNC] CLIENT: ',
+      ancestorHash,
+      ' SERVER: ',
+      serverState.checksum
+    );
+
+    if (ancestorHash !== serverState.checksum) {
+      if (fullSync) {
+        // Something went wrong after trying a full sync, we probably can't do anything about it!
+        // serverState.base should have contained a verbatim copy of what the server has, so this is weird.
+        console.log(
+          '[SYNC] Yikes! Something went wrong while attempting full sync'
+        );
+        console.log(
+          'Client calculated',
+          SharedLib.commonUtils.getHash(ancestorHash),
+          'Server has',
+          SharedLib.commonUtils.getHash(serverState.base)
+        );
+
+        console.log(JSON.stringify(ancestorHash, null, 2));
+        console.log(SharedLib.commonUtils.getObjectString(ancestorHash));
+        throw new Error('-3');
+      } else {
+        // Something went wrong with the patch-based sync, perhaps the server's cached data was incorrect
+        // We should be able to repeat the request with type "full" so we'll get the whole state back, not just the patches
+        console.warn(
+          '[SYNC] Something went wrong while attempting patch sync'
+        );
+        console.warn(
+          SharedLib.commonUtils.getHash(this.getLocalState()),
+          serverState.checksum
+        );
+
+        console.warn(
+          SharedLib.commonUtils.getObjectString(
+            JSON.stringify(this.getLocalState(), null, 2)
+          )
+        );
+
+        console.warn(
+          SharedLib.commonUtils.insertNewlines(
+            SharedLib.commonUtils.getObjectString(this.getLocalState())
+          )
+        );
+        throw new Error('-2');
+      }
+    } else {
+      console.log(
+        '[SYNC] Sync was successful! (client and server checksums match)'
+      );
+    }
+
+    return {
+      ancestor: tempAncestor,
+      received: serverState.base ? undefined : (serverState.patch ?? []),
+    };
+  }
+
+  _sendTreeRequest = async (body: unknown) =>
+    await this.requestAuth(
+      'POST',
+      'server/sync/tree',
+      JSON.stringify(body),
+      undefined,
+      SYNC_TIMEOUT_MS
+    );
+
+  /** Also true if we can't tell */
+  async _isAncestorSavedAs(hash?: string): Promise<boolean> {
+    const saved = await this.storage.getAncestorHash!(this.getAncestorState());
+    return saved === null || saved === hash;
+  }
+
+  _applySyncResult(
+    stateToSync: TopLevelClient,
+    sent: Operation[],
+    { ancestor, received }: SyncResult
+  ): void {
+    if (!ancestor) {
+      // What we sent is the new ancestor, and the local state is already correct, including any edits made during the request
+      console.log('[SYNC] Sync was successful! No updates from server');
+      this.setAncestorState(stateToSync);
+      reRender();
+      this._saveAfterSync(sent);
+      return;
+    }
+
+    // Gather any changes that were made locally since we made the copy
+    const localChangesDuringRequest = SharedLib.objectMerge.diff(
+      stateToSync,
+      this.getLocalState()
+    );
+
+    console.log('[SYNC] Local changes', localChangesDuringRequest);
+
+    // Apply them to the new local state
+    const newLocalState =
+      localChangesDuringRequest.length > 0
+        ? SharedLib.objectMerge.patch(
+            ancestor,
+            localChangesDuringRequest,
+            true
+          )
+        : ancestor;
+
+    // Set local state to the ancestor state (w/ localChangesDuringRequest applied)
+    this.setLocalStateNoSideEffects(newLocalState);
+
+    // Now set the ancestor, it's important to do this last as having an updated ancestor but not an updated local state would cause
+    // a patch with deletions possibly resulting in data loss.
+    this.setAncestorState(ancestor);
+
+    reRender();
+    this._saveAfterSync(received && [...sent, ...received]);
   }
 
   /**
