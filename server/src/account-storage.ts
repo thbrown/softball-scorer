@@ -12,6 +12,7 @@ import {
 } from 'prolly-tree-store';
 import type DatabaseCallsAbstractBlob from './database-calls-abstract-blob';
 import BlobLocation from './database-calls-abstract-blob-types';
+import { ChunkCachingAdapter, RootCachingAdapter } from './cached-adapter';
 import logger from './logger';
 import { TreeSync } from './tree-sync';
 
@@ -20,6 +21,8 @@ const { TLSchemas, validateSchema } = SharedLib.schemaValidation;
 
 // Every chunk is a request, so they're larger than in the browser
 const CHUNK_SIZE = 64 * 1024;
+// For all accounts together. Most syncs only need the same few chunks as the one before.
+const CHUNK_CACHE_SIZE = 16 * 1024 * 1024;
 const CLEAN_UP_PERIOD_MS = 30 * 60 * 1000;
 // Old data can only be deleted once it's an hour old (see graceMs in prolly-tree-store), so wait until all of it is
 const CLEAN_UP_DELAY_MS = 2 * 60 * 60 * 1000;
@@ -38,6 +41,12 @@ interface Base {
   privateVersion: string;
 }
 
+const openStore = (adapter: StorageAdapter) =>
+  new ProllyTreeStore({
+    adapter,
+    sharedChunks: true,
+    initialState: { chunkSize: CHUNK_SIZE },
+  });
 const toPlainJson = (value: any) => JSON.parse(JSON.stringify(value));
 export const accountKey = (accountId: string) =>
   ProllyTreeStore.asKey(`${accountId}/current`);
@@ -69,12 +78,17 @@ export default class AccountStorage {
   /** When each account was last changed, unless it was cleaned up since */
   private readonly changed = new Map<string, number>();
 
-  constructor(readonly adapter: StorageAdapter) {
-    this.store = new ProllyTreeStore({
-      adapter,
-      sharedChunks: true,
-      initialState: { chunkSize: CHUNK_SIZE },
-    });
+  readonly adapter: StorageAdapter;
+
+  constructor(adapter: StorageAdapter) {
+    this.adapter = new ChunkCachingAdapter(adapter, CHUNK_CACHE_SIZE);
+    this.store = openStore(this.adapter);
+  }
+
+  /** For a single request that needs the same root pointers several times. Call `forget` before trying again after a conflict. */
+  openForRequest() {
+    const adapter = new RootCachingAdapter(this.adapter);
+    return { store: openStore(adapter), forget: () => adapter.forget() };
   }
 
   /** For the versions that a device got from its last syncs (see TreeSync) */

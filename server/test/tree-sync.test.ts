@@ -1,4 +1,4 @@
-import { test, describe, beforeEach, afterEach, expect } from 'vitest';
+import { test, describe, beforeEach, afterEach, expect, vi } from 'vitest';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -108,27 +108,26 @@ class Device {
   }
 }
 
-/** Counts what's read and written while running something */
+/** Lists the files that are read and written while running something */
 const measure = async (run: () => Promise<unknown>) => {
-  const counts = { reads: 0, writes: 0, bytes: 0 };
-  const { readBlobVersioned, persistBlob } = FileStorageAdapter.prototype;
-  const adapter = accounts.adapter as FileStorageAdapter;
-  adapter.readBlobVersioned = async (key) => {
-    const blob = await readBlobVersioned.call(adapter, key);
-    counts.reads++;
-    counts.bytes += blob.value.length;
-    return blob;
-  };
-  adapter.persistBlob = async (key, value) => {
-    counts.writes++;
-    await persistBlob.call(adapter, key, value);
-  };
-  await run();
-  Object.assign(adapter, {
-    readBlobVersioned: readBlobVersioned.bind(adapter),
-    persistBlob: persistBlob.bind(adapter),
+  const requests: string[] = [];
+  const spies = (['readBlobVersioned', 'persistBlob'] as const).map((name) => {
+    const original: any = FileStorageAdapter.prototype[name];
+    return vi
+      .spyOn(FileStorageAdapter.prototype, name)
+      .mockImplementation(async function (this: any, ...args: any[]) {
+        requests.push(
+          `${name === 'persistBlob' ? 'write' : 'read'} ${args[0]}`
+        );
+        return await original.apply(this, args);
+      });
   });
-  return counts;
+  await run();
+  for (const spy of spies) spy.mockRestore();
+  return {
+    reads: requests.filter((request) => request.startsWith('read')),
+    writes: requests.filter((request) => request.startsWith('write')),
+  };
 };
 
 describe('Tree sync', { timeout: 60000 }, () => {
@@ -264,13 +263,16 @@ describe('Tree sync', { timeout: 60000 }, () => {
         );
       add(a);
       add(b);
-      const store: any = accounts.store;
-      const original = store[method];
-      store[method] = async (...args: any[]) => {
-        store[method] = original;
-        await b.sync();
-        return await original.apply(store, args);
-      };
+      const original: any = ProllyTreeStore.prototype[method];
+      const spy = vi
+        .spyOn(ProllyTreeStore.prototype, method)
+        .mockImplementation(async function (this: any, ...args: any[]) {
+          spy.mockRestore();
+          await b.sync();
+          return await original.apply(this, args);
+        });
+      await a.sync();
+      // If it was after a's edit was saved, then a gets it the next time
       await a.sync();
       expect(a.local).toEqual(await getServerState());
       expect(
@@ -368,18 +370,24 @@ describe('Tree sync', { timeout: 60000 }, () => {
     });
     await a.sync();
     await b.sync();
-    const total = JSON.stringify(a.local).length;
 
     const edit = async () => {
       a.edit((state) => (state.teams[0].games[200].opponent += '!'));
       await a.sync();
     };
     const sent = await measure(edit);
-    expect(sent.writes).toBeLessThan(10);
+    // Requests are what takes time: the three root pointers, the changed chunks, and the two pointers to the new version
+    expect(sent.reads).toHaveLength(3);
+    expect(sent.writes.length).toBeLessThan(6);
     const received = await measure(() => b.sync());
     expect(b.local).toEqual(a.local);
-    expect(sent.bytes).toBeLessThan(total);
-    expect(received.writes).toBeLessThan(3);
+    expect(received.reads).toHaveLength(3);
+    expect(received.writes).toHaveLength(1);
+
+    // Without anything in memory it still only reads a few chunks
+    accounts = new AccountStorage(new FileStorageAdapter(at('tree')));
+    withAccountStorage(database, accounts);
+    expect((await measure(edit)).reads.length).toBeLessThan(12);
   });
 
   test('does not let clients change what only the server may change, or save something invalid', async () => {
