@@ -16,6 +16,8 @@ const { loadParts, partsFromStored, partsToStored } = SharedLib.storedFormat;
 const { CURRENT_VERSION } = SharedLib.schemaMigration;
 const { TLSchemas, validateSchema } = SharedLib.schemaValidation;
 
+type Storage = ReturnType<AccountStorage['openForRequest']>;
+
 const MAX_PAGE_SIZE = 4 * 1024 * 1024;
 
 export interface TreeSyncRequest {
@@ -68,13 +70,14 @@ export class TreeSync {
       throw new HandledError(accountId, 400, 'Invalid sync request');
     }
 
-    const { store } = this.accounts;
+    const storage = this.accounts.openForRequest();
     const current = accountKey(accountId);
     const versions = [0, 1].map((i) =>
       AccountStorage.deviceKey(accountId, deviceId, i)
     );
-    const versionHashes = await Promise.all(
-      versions.map((key) => this.getHash(key))
+    // Each request to the storage takes a while, so do as many as possible at once
+    let [hash, ...versionHashes] = await Promise.all(
+      [current, ...versions].map((key) => this.getHash(storage, key))
     );
     const find = (hash: string | null) =>
       versions[versionHashes.indexOf(hash as any)];
@@ -85,24 +88,27 @@ export class TreeSync {
       if (!target || base === undefined) throw gone(accountId);
       return {
         hash: page.hash,
-        ...(await this.getPage(accountId, base, target, page.after)),
+        ...(await this.getPage(storage, accountId, base, target, page.after)),
         baseHash: ancestorHash,
       };
     }
 
-    await this.upgrade(accountId);
-    let hash: string | null = await this.getHash(current);
+    if (hash !== null && (await this.upgrade(storage, accountId))) {
+      hash = await this.getHash(storage, current);
+    }
     if (hash === null) throw new HandledError(accountId, 404, 'No account');
 
     let base = ancestorHash === null ? undefined : find(ancestorHash);
     if (!base && hash === ancestorHash) {
       // Remember this version before it changes
-      if (await this.snapshot(accountId, versions[0], hash)) base = versions[0];
+      if (await this.snapshot(storage, accountId, versions[0], hash)) {
+        base = versions[0];
+      }
     }
 
     let isOnlyTheirs = false;
     if (patch.length > 0) {
-      const merged = await this.merge(accountId, patch);
+      const merged = await this.merge(storage, accountId, patch);
       hash = merged.hash;
       isOnlyTheirs = merged.previousHash === ancestorHash;
     }
@@ -110,9 +116,9 @@ export class TreeSync {
 
     const target = versions[base === versions[0] ? 1 : 0];
     if (hash !== versionHashes[versions.indexOf(target)]) {
-      while (!(await this.snapshot(accountId, target, hash!))) {
+      while (!(await this.snapshot(storage, accountId, target, hash!))) {
         // Someone else changed it in the meantime
-        hash = await this.getHash(current);
+        hash = await this.getHash(storage, current);
         if (hash === null) throw new HandledError(accountId, 404, 'No account');
         isOnlyTheirs = false;
       }
@@ -120,14 +126,17 @@ export class TreeSync {
     if (isOnlyTheirs) return { hash: hash! };
     return {
       hash: hash!,
-      ...(await this.getPage(accountId, base ?? null, target)),
+      ...(await this.getPage(storage, accountId, base ?? null, target)),
       baseHash: base ? ancestorHash : null,
     };
   }
 
   /** Does the same as DatabaseCallsAbstractBlob.patchState, but only loads what the patch touches */
-  private async merge(accountId: string, unsafePatch: Operation[]) {
-    const { store } = this.accounts;
+  private async merge(
+    { store, forget }: Storage,
+    accountId: string,
+    unsafePatch: Operation[]
+  ) {
     const key = accountKey(accountId);
     const patch = new PatchManager().securePatch(unsafePatch, accountId);
     const read = limitConcurrency(async (pointer: string) => {
@@ -139,8 +148,11 @@ export class TreeSync {
       }
     });
 
+    let isRetry = false;
     return await this.database._retryOnConflict(accountId, () =>
       translateErrors(async () => {
+        if (isRetry) forget();
+        isRetry = true;
         const previousHash = await store.getRootHash(key);
         const before = await loadParts(patch, read);
         const merged = SharedLib.objectMerge.patch(
@@ -168,24 +180,27 @@ export class TreeSync {
     );
   }
 
-  /** Reading an account upgrades it, but we're not reading all of it */
-  private async upgrade(accountId: string) {
-    if (this.upToDate.has(accountId)) return;
+  /** Reading an account upgrades it, but we're not reading all of it. Returns whether it changed. */
+  private async upgrade({ store, forget }: Storage, accountId: string) {
+    if (this.upToDate.has(accountId)) return false;
     const version = await translateErrors(() =>
-      this.accounts.store.get(
-        accountKey(accountId),
-        '/_metadata/_version' as any
-      )
+      store.get(accountKey(accountId), '/_metadata/_version' as any)
     );
-    if (version !== CURRENT_VERSION) {
+    const isOld = version !== CURRENT_VERSION;
+    if (isOld) {
       await this.database.getClientState(accountId);
+      forget();
     }
     this.upToDate.add(accountId);
+    return isOld;
   }
 
-  private async getHash(key: KeyString): Promise<string | null> {
+  private async getHash(
+    { store }: Storage,
+    key: KeyString
+  ): Promise<string | null> {
     try {
-      return await this.accounts.store.getRootHash(key);
+      return await store.getRootHash(key);
     } catch (e) {
       if (e instanceof BlobNotFoundError) return null;
       throw e;
@@ -193,29 +208,32 @@ export class TreeSync {
   }
 
   /** Returns false if the account isn't at that version anymore */
-  private async snapshot(accountId: string, to: KeyString, hash: string) {
+  private async snapshot(
+    { store, forget }: Storage,
+    accountId: string,
+    to: KeyString,
+    hash: string
+  ) {
     try {
-      await this.accounts.store.snapshot(
-        accountKey(accountId),
-        to,
-        hash as any
-      );
+      await store.snapshot(accountKey(accountId), to, hash as any);
       this.accounts.markChanged(accountId);
       return true;
     } catch (e) {
-      if (e instanceof ConcurrentModificationError) return false;
-      throw e;
+      if (!(e instanceof ConcurrentModificationError)) throw e;
+      forget();
+      return false;
     }
   }
 
   private async getPage(
+    { store }: Storage,
     accountId: string,
     from: KeyString | null,
     to: KeyString,
     after?: string
   ) {
     try {
-      const { patch, next } = await this.accounts.store.diffPage(from, to, {
+      const { patch, next } = await store.diffPage(from, to, {
         maxBytes: MAX_PAGE_SIZE,
         after,
       });
