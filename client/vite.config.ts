@@ -3,6 +3,21 @@ import react from '@vitejs/plugin-react';
 import { nodePolyfills } from 'vite-plugin-node-polyfills';
 import copy from 'rollup-plugin-copy';
 import { VitePWA } from 'vite-plugin-pwa';
+import { execSync } from 'child_process';
+
+// Shown in the menu. Cloud Build doesn't have the git history, so gcp-build.sh passes it in.
+const getVersion = () => {
+  try {
+    return execSync("git log -1 --abbrev=7 --format='%h (%cs)'", {
+      stdio: ['ignore', 'pipe', 'ignore'],
+    })
+      .toString()
+      .trim();
+  } catch {
+    return 'unknown';
+  }
+};
+process.env.VITE_APP_VERSION ||= getVersion();
 
 function CustomHmr() {
   return {

@@ -288,6 +288,17 @@ class CardMenu extends Component<Record<string, never>, CardMenuState> {
             Add App to Homescreen
           </ListButton>
         )}
+        <div
+          id="version"
+          style={{
+            margin: '1rem',
+            textAlign: 'center',
+            fontSize: 'small',
+            opacity: 0.6,
+          }}
+        >
+          Version {import.meta.env.VITE_APP_VERSION}
+        </div>
       </Card>
     );
   }

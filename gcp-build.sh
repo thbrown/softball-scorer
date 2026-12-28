@@ -36,7 +36,8 @@ gsutil rm "${COMMIT_FILE}" 2>/dev/null || true
 
 # Start a new build (async — the VM service account may lack log-streaming permission)
 echo "Building Project ${PROJECT} at commit ${COMMIT}"
-BUILD_ID=$(gcloud builds submit --config deploy/cloudbuild.yml --async --format='value(id)')
+VERSION=$(git log -1 --abbrev=7 --format='%h (%cs)')
+BUILD_ID=$(gcloud builds submit --config deploy/cloudbuild.yml --substitutions="_VERSION=${VERSION}" --async --format='value(id)')
 echo "Build submitted: ${BUILD_ID}"
 
 # Poll until the build finishes
