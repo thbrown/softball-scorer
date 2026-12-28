@@ -1,62 +1,11 @@
 import type {
-  BlobVersion,
   KeyString,
   StorageAdapter,
   StoredBlob,
   VersionedBlob,
 } from 'prolly-tree-store';
-
-/** What sharedChunks needs, see prolly-tree-store */
-type Adapter = StorageAdapter &
-  Required<
-    Pick<
-      StorageAdapter,
-      | 'listBlobs'
-      | 'readBlobVersioned'
-      | 'persistBlobIf'
-      | 'listBlobVersions'
-      | 'deleteBlobIf'
-    >
-  >;
-
-const isChunk = (key: KeyString) => key.startsWith('shared/');
-const isRoot = (key: KeyString) => key.startsWith('__root__/');
-
-/** Passes everything on, so that the ones below only have to define what's different */
-class PassThroughAdapter implements Adapter {
-  protected readonly inner: Adapter;
-  constructor(inner: StorageAdapter) {
-    this.inner = inner as Adapter;
-  }
-  async readBlob(key: KeyString): Promise<StoredBlob> {
-    return await this.inner.readBlob(key);
-  }
-  async readBlobVersioned(key: KeyString): Promise<VersionedBlob> {
-    return await this.inner.readBlobVersioned(key);
-  }
-  async persistBlob(key: KeyString, value: StoredBlob): Promise<void> {
-    await this.inner.persistBlob(key, value);
-  }
-  async persistBlobIf(
-    key: KeyString,
-    value: StoredBlob,
-    version: string | null
-  ): Promise<void> {
-    await this.inner.persistBlobIf(key, value, version);
-  }
-  async deleteBlob(key: KeyString): Promise<void> {
-    await this.inner.deleteBlob(key);
-  }
-  async deleteBlobIf(key: KeyString, version: string): Promise<boolean> {
-    return await this.inner.deleteBlobIf(key, version);
-  }
-  async listBlobs(prefix: string): Promise<KeyString[]> {
-    return await this.inner.listBlobs(prefix);
-  }
-  async listBlobVersions(prefix: string): Promise<BlobVersion[]> {
-    return await this.inner.listBlobVersions(prefix);
-  }
-}
+import { isChunk, isRoot, PassThroughAdapter } from './pass-through-adapter';
+import { countChunkFromMemory } from './sync-stats';
 
 /**
  * Keeps the most recently used chunks in memory. They're named after the hash of their content, so they never change.
@@ -81,10 +30,13 @@ export class ChunkCachingAdapter extends PassThroughAdapter {
     const chunk = this.chunks.get(key);
     if (chunk !== undefined) {
       this.remember(key, chunk);
+      countChunkFromMemory();
       return chunk;
     }
     let read = this.reading.get(key);
-    if (!read) {
+    if (read) {
+      countChunkFromMemory();
+    } else {
       read = super.readBlob(key).finally(() => this.reading.delete(key));
       this.reading.set(key, read);
     }
