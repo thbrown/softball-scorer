@@ -174,6 +174,107 @@ describe('Syncing by root hash', { timeout: 60000 }, () => {
     expect(downloads()).toHaveLength(clients.length);
   });
 
+  describe('of a large account', () => {
+    const fill = (client) => {
+      const template = mockData.teams.flatMap((t) => t.games)[0];
+      const large = clone(client.getLocalState());
+      for (let t = 0; t < 4; t++) {
+        const games = Array.from({ length: 60 }, (_, g) => ({
+          ...clone(large.teams[0]?.games[0] ?? template),
+          id: `game${t}-${g}`,
+          opponent: 'x'.repeat(10000),
+        }));
+        large.teams.push({ id: `team${t}`, name: `Team ${t}`, games });
+      }
+      client.setLocalState(large);
+    };
+    const recordProgress = (client) => {
+      const all = [];
+      client.syncProgress.subscribe(() => all.push(client.syncProgress.get()));
+      return all;
+    };
+    const expectToIncrease = (numbers) =>
+      expect(numbers).toEqual([...numbers].sort((a, b) => a - b));
+
+    it('shows the progress in both directions', async () => {
+      const [client, other] = [await openApp('a'), await openApp('b')];
+      await client.sync();
+      fill(client);
+      client.maxUploadSize = 1024 * 1024;
+      const { requestAuth } = client;
+      client.requestAuth = async (...args) => {
+        const [, , body, , , onUploadProgress] = args;
+        onUploadProgress?.(body.length / 2);
+        return await requestAuth(...args);
+      };
+      const uploads = recordProgress(client);
+      expect(await client.sync()).toEqual(200);
+      expect(uploads.at(-1)).toBeUndefined();
+      const shown = uploads.slice(0, -1);
+      expect(shown.every((p) => p.direction === 'upload')).toEqual(true);
+      expect(shown.length).toBeGreaterThan(4);
+      expectToIncrease(shown.map((p) => p.fraction));
+      expect(shown.at(-1).fraction).toBeGreaterThan(0.6);
+      const totals = shown.map((p) => p.total);
+      expect(Math.max(...totals) / Math.min(...totals)).toBeLessThan(1.05);
+
+      const downloads = recordProgress(other);
+      expect(await other.sync()).toEqual(200);
+      expect(downloads.at(-1)).toBeUndefined();
+      const fractions = downloads.slice(0, -1).map((p) => p.fraction);
+      expect(fractions.length).toBeGreaterThan(1);
+      expectToIncrease(fractions);
+      expect(fractions[0]).toBeGreaterThan(0.1);
+      expect(fractions[0]).toBeLessThan(0.7);
+      expect(fractions.at(-1)).toBeGreaterThan(0.6);
+      await expectInSync(other);
+
+      uploads.length = 0;
+      client.addTeam('Small');
+      await client.sync();
+      expect(uploads).toEqual([]);
+    });
+
+    it('continues a download where it lost the connection', async () => {
+      const [client, other] = [await openApp('a'), await openApp('b')];
+      await client.sync();
+      fill(client);
+      await client.sync();
+
+      const pages = () =>
+        requests.filter((r) => r.page).map((r) => r.page.after);
+      requests = [];
+      onRequest = () => {
+        if (pages().length === 2) throw new Error('-1');
+      };
+      expect(await other.sync()).toEqual(-1);
+      expect(other.syncProgress.get()).toBeUndefined();
+      const [firstPage, lostPage] = pages();
+      onRequest = () => {};
+      requests = [];
+      expect(await other.sync()).toEqual(200);
+      expect(pages()[0]).toEqual(lostPage);
+      expect(pages()).not.toContain(firstPage);
+      await expectInSync(other);
+    });
+
+    it('starts over if the account changed since the connection was lost', async () => {
+      const [client, other] = [await openApp('a'), await openApp('b')];
+      await client.sync();
+      fill(client);
+      await client.sync();
+      onRequest = (from, body) => {
+        if (from === other && body.page) throw new Error('-1');
+      };
+      expect(await other.sync()).toEqual(-1);
+      onRequest = () => {};
+      client.addTeam('Meanwhile');
+      await client.sync();
+      expect(await other.sync()).toEqual(200);
+      await expectInSync(other);
+    });
+  });
+
   it('goes back to what the server has if it did not accept an edit', async () => {
     const client = await openApp('a');
     await client.sync();

@@ -23,7 +23,9 @@ import {
   type Change,
 } from './state-changes';
 
+import { MIN_SIZE_TO_SHOW, SyncProgressStore } from './sync-progress';
 import {
+  DownloadTracker,
   getTreeChanges,
   syncTree,
   TreeSyncUnavailableError,
@@ -194,6 +196,15 @@ export class GlobalState {
   canSyncTree = true; // Until we find out that the server doesn't support it
   editCount: number;
   maxUploadSize: number;
+  syncProgress = new SyncProgressStore();
+  uploadedSize = 0; // By the syncs before this one, if it takes several to upload everything
+  downloads = new DownloadTracker((progress) =>
+    this.syncProgress.set({
+      direction: 'download',
+      bytes: progress.bytes,
+      fraction: progress.getFraction(),
+    })
+  );
 
   constructor(
     stateContainer?: StateContainer,
@@ -339,7 +350,9 @@ export class GlobalState {
 
       // Too much for one request? Then sync as if the user had only made some of the changes so far. The rest is handled like
       // edits made during the request, and sent by the next sync, which follows right after this one.
-      const isPartial = JSON.stringify(patch).length > this.maxUploadSize;
+      const totalSize = JSON.stringify(patch).length;
+      const isPartial = totalSize > this.maxUploadSize;
+      let pageSize = totalSize;
       if (isPartial) {
         await letPageRespond();
         stateToSync = takePage(
@@ -351,7 +364,9 @@ export class GlobalState {
           ancestorState,
           stateToSync
         );
+        pageSize = JSON.stringify(patch).length;
       }
+      const onUploadProgress = this._trackUpload(totalSize);
       await letPageRespond();
       console.log('[SYNC] Syncing...');
       const isTreeSync = !!this.storage.getAncestorHash && this.canSyncTree;
@@ -360,8 +375,19 @@ export class GlobalState {
           ? await this.storage.getAncestorHash!(ancestorState)
           : null;
       const result: SyncResult = isTreeSync
-        ? await syncTree(this._sendTreeRequest, ancestorState, ancestorHash, patch)
-        : await this._syncRegularly(stateToSync, patch, fullSync);
+        ? await syncTree(
+            (body) => this._sendTreeRequest(body, onUploadProgress),
+            ancestorState,
+            ancestorHash,
+            patch,
+            this.downloads
+          )
+        : await this._syncRegularly(
+            stateToSync,
+            patch,
+            fullSync,
+            onUploadProgress
+          );
 
       // The local state was swapped out while we were syncing (e.g. re-loaded from storage when the window regained focus).
       // This response is for the old one. Applying it would overwrite any edits that only the new one has, so start over.
@@ -384,7 +410,8 @@ export class GlobalState {
           this._sendTreeRequest,
           ancestorState,
           ancestorHash,
-          result.hash!
+          result.hash!,
+          this.downloads
         );
         if (wasReplaced()) return await this._retrySync(200, fullSync);
         this._applySyncResult(stateToSync, patch, changes);
@@ -393,8 +420,11 @@ export class GlobalState {
         }
       }
 
+      this.uploadedSize = isPartial ? this.uploadedSize + pageSize : 0;
+      if (!isPartial) this.syncProgress.set(undefined);
       return await this._finishSyncOrContinue(200, isPartial);
     } catch (err) {
+      this.syncProgress.set(undefined);
       // We might be able to re-try some problems, like if the network is temporarily out
       this._setSyncState(SYNC_STATUS_ENUM.PENDING, false); // Assume re-try
       const errorMessage = err instanceof Error ? err.message : String(err);
@@ -464,7 +494,8 @@ export class GlobalState {
   async _syncRegularly(
     stateToSync: TopLevelClient,
     patch: Operation[],
-    fullSync?: boolean
+    fullSync?: boolean,
+    onUploadProgress?: (bytes: number) => void
   ): Promise<SyncResult> {
     const checksum = await SharedLib.commonUtils.getHashWithPauses(
       stateToSync,
@@ -475,7 +506,8 @@ export class GlobalState {
       'server/sync',
       JSON.stringify({ checksum, patch, type: fullSync ? 'full' : 'any' }),
       undefined,
-      SYNC_TIMEOUT_MS
+      SYNC_TIMEOUT_MS,
+      onUploadProgress
     );
     if (response.status !== 200) {
       throw new Error(String(response.status));
@@ -583,14 +615,41 @@ export class GlobalState {
     };
   }
 
-  _sendTreeRequest = async (body: unknown) =>
+  _sendTreeRequest = async (
+    body: { patch?: Operation[] },
+    onUploadProgress?: (bytes: number) => void
+  ) =>
     await this.requestAuth(
       'POST',
       'server/sync/tree',
       JSON.stringify(body),
       undefined,
-      SYNC_TIMEOUT_MS
+      SYNC_TIMEOUT_MS,
+      body.patch && onUploadProgress // Otherwise it's asking for the next page of a download
     );
+
+  /**
+   * Shows the progress if there's a lot left to upload.
+   *
+   * @param remaining Size of what this sync and the ones that directly follow it will send
+   * @returns What to call with the number of bytes that this sync has sent so far, or undefined if there's no need to
+   */
+  _trackUpload(remaining: number): ((bytes: number) => void) | undefined {
+    const total = this.uploadedSize + remaining;
+    if (total < MIN_SIZE_TO_SHOW) return undefined;
+    const start = this.uploadedSize;
+    const onProgress = (sent: number) => {
+      const bytes = Math.min(start + sent, total);
+      this.syncProgress.set({
+        direction: 'upload',
+        bytes,
+        total,
+        fraction: bytes / total,
+      });
+    };
+    onProgress(0);
+    return onProgress;
+  }
 
   /** Also true if we can't tell */
   async _isAncestorSavedAs(hash?: string): Promise<boolean> {
@@ -690,10 +749,12 @@ export class GlobalState {
   }
 
   resetSyncState(): void {
+    this.uploadedSize = 0;
     this._setSyncState(SYNC_STATUS_ENUM.UNKNOWN, false);
   }
 
   resetState(): void {
+    this.uploadedSize = 0;
     this._setSyncState(SYNC_STATUS_ENUM.UNKNOWN, false);
 
     this.online = true;
@@ -2401,7 +2462,8 @@ export class GlobalState {
     body?: string,
     controller?: AbortController,
     overrideTimeout?: number,
-    isAuth?: boolean
+    isAuth?: boolean,
+    onUploadProgress?: (bytes: number) => void
   ): Promise<NetworkResponse<T>> {
     try {
       const response = await network.request<T>(
@@ -2409,7 +2471,8 @@ export class GlobalState {
         url,
         body,
         controller,
-        overrideTimeout
+        overrideTimeout,
+        onUploadProgress
       );
       this.setStatusBasedOnHttpResponse(response.status, isAuth);
       return response;
@@ -2462,7 +2525,8 @@ export class GlobalState {
     url: string,
     body?: string,
     controller?: AbortController,
-    overrideTimeout?: number
+    overrideTimeout?: number,
+    onUploadProgress?: (bytes: number) => void
   ): Promise<NetworkResponse<T>> {
     return await this._request<T>(
       method,
@@ -2470,7 +2534,8 @@ export class GlobalState {
       body,
       controller,
       overrideTimeout,
-      true
+      true,
+      onUploadProgress
     );
   }
 

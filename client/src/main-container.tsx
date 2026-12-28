@@ -5,6 +5,7 @@ import { getGlobalState } from 'state';
 import CardNotFound from 'cards/card-not-found';
 import CardLoading from 'cards/card-loading';
 import DataContainer from 'elements/data-container';
+import SyncProgressBar from 'elements/sync-progress-bar';
 import { Dialog } from 'dialog';
 import config from './config';
 
@@ -215,6 +216,7 @@ export default class MainContainer extends expose.Component<MainContainerProps, 
     return (
       <div className="app-container">
         {CardComponent}
+        <SyncProgressBar />
         <Dialog {...this.state.dialog} />
       </div>
     );

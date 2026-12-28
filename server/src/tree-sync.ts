@@ -5,6 +5,7 @@ import {
   ConcurrentModificationError,
   type JSONPatchDocument,
   type KeyString,
+  type ProllyTreeStore,
 } from 'prolly-tree-store';
 import AccountStorage, { accountKey, translateErrors } from './account-storage';
 import type DatabaseCallsAbstractBlob from './database-calls-abstract-blob';
@@ -18,7 +19,10 @@ const { TLSchemas, validateSchema } = SharedLib.schemaValidation;
 
 type Storage = ReturnType<AccountStorage['openForRequest']>;
 
-const MAX_PAGE_SIZE = 4 * 1024 * 1024;
+// Clients show the progress after each page, and continue with the last one if they lose the connection
+const MAX_PAGE_SIZE = 1024 * 1024;
+// They're also part of the requests for the other pages. With more teams than this, the progress is less accurate.
+const MAX_GAME_LISTS = 100;
 
 export interface TreeSyncRequest {
   /** Root hash of the version that the client got from its last sync, or null if it doesn't have one */
@@ -236,6 +240,7 @@ export class TreeSync {
       const { patch, next } = await store.diffPage(from, to, {
         maxBytes: MAX_PAGE_SIZE,
         after,
+        first: from || after ? undefined : await getGameLists(store, to),
       });
       return { patch: JSON.parse(patch) as Operation[], next };
     } catch (e) {
@@ -245,6 +250,19 @@ export class TreeSync {
     }
   }
 }
+
+/** For sending these before everything else, so that the client can tell how much of a download is left */
+const getGameLists = async (store: ProllyTreeStore, key: KeyString) => {
+  try {
+    const teams: any = await store.get(key, '/_teams/&order' as any);
+    return Object.keys(teams)
+      .slice(0, MAX_GAME_LISTS)
+      .map((id) => `/_teams/$${id}/_games/&order` as any);
+  } catch (e) {
+    if (e instanceof BlobNotFoundError) return []; // There are no teams
+    throw e;
+  }
+};
 
 const gone = (accountId: string) =>
   new HandledError(accountId, 409, 'That version is gone, sync again');
