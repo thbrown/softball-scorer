@@ -69,6 +69,23 @@ jsonPayload.accountId="<some account id>"
 severity>=WARNING
 ```
 
+### Finding a better chunk size
+
+With `"accountFormat": "ProllyTree"`, every successful sync logs a line like this. It has no account data, except for the account ID that
+every line has.
+
+```
+Sync stats {"api":"tree","type":"edit","ms":310,"storageMs":240,"bytesReceived":412,"bytesSent":75,"chunksRead":2,"chunkBytesRead":130000,"chunksFromMemory":17,"chunksWritten":3,"chunkBytesWritten":140000,"otherRequests":5}
+```
+
+`storageMs` is how much of `ms` was spent waiting for the storage. `ms` doesn't include receiving the request or sending the response.
+
+- Many `chunksRead`, while `storageMs` is most of `ms`: larger chunks could help (`CHUNK_SIZE` in `server/src/account-storage.ts`).
+- Edits with a large `chunkBytesWritten` compared to `bytesReceived`: smaller chunks could help.
+- `otherRequests` doesn't depend on the chunk size.
+
+Changing the size needs no migration. An account keeps the size that it was created with until all of it is written again.
+
 ### Dev / local
 
 On a developer machine, stdout is a TTY so the logger falls back to the legacy

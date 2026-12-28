@@ -14,6 +14,7 @@ import type DatabaseCallsAbstractBlob from './database-calls-abstract-blob';
 import BlobLocation from './database-calls-abstract-blob-types';
 import { ChunkCachingAdapter, RootCachingAdapter } from './cached-adapter';
 import logger from './logger';
+import { MeasuringAdapter } from './sync-stats';
 import { TreeSync } from './tree-sync';
 
 const { toStored, fromStored } = SharedLib.storedFormat;
@@ -81,7 +82,10 @@ export default class AccountStorage {
   readonly adapter: StorageAdapter;
 
   constructor(adapter: StorageAdapter) {
-    this.adapter = new ChunkCachingAdapter(adapter, CHUNK_CACHE_SIZE);
+    this.adapter = new ChunkCachingAdapter(
+      new MeasuringAdapter(adapter),
+      CHUNK_CACHE_SIZE
+    );
     this.store = openStore(this.adapter);
   }
 

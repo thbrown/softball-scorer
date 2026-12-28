@@ -21,6 +21,7 @@ import optimizationCompleteEmailHtml from './email/optimization-complete-email-h
 import SharedLib from 'shared-lib';
 import { readFile } from 'fs';
 import { sync } from './sync';
+import { getSyncType, SyncStats } from './sync-stats';
 import {
   CacheService,
   DatabaseService,
@@ -37,10 +38,12 @@ declare global {
       redirect: (url: string) => void;
       sendFile: (path: string) => void;
       set: (key: string, value: string) => void;
+      getHeader: (name: string) => number | string | string[] | undefined;
       cookie: (name: string, value: string, options?: unknown) => this;
       clearCookie: (name: string, options?: unknown) => this;
     }
     interface Request {
+      headers: http.IncomingHttpHeaders;
       originalUrl: string;
       isAuthenticated: () => boolean;
       logIn: (user: unknown, callback: (err?: unknown) => void) => void;
@@ -740,9 +743,17 @@ export class SoftballServer {
         const sessionId = req.sessionID;
         const data = req.body;
 
-        const response = await sync({ accountId, sessionId, data });
+        const stats = new SyncStats();
+        const response = await stats.measure(() =>
+          sync({ accountId, sessionId, data })
+        );
 
         res.status(200).send(response);
+        // It only knows about requests to this kind of storage
+        if (this.databaseCalls.treeSync) {
+          const type = getSyncType(data, response);
+          stats.log(accountId, 'regular', type, req, res);
+        }
       })
     );
 
@@ -768,7 +779,12 @@ export class SoftballServer {
           .digest('hex')
           .slice(0, 16);
         const accountId = extractSessionInfo(req, 'accountId');
-        res.status(200).send(await treeSync.sync(accountId, deviceId, req.body));
+        const stats = new SyncStats();
+        const response = await stats.measure(() =>
+          treeSync.sync(accountId, deviceId, req.body)
+        );
+        res.status(200).send(response);
+        stats.log(accountId, 'tree', getSyncType(req.body, response), req, res);
       })
     );
 
