@@ -1,6 +1,7 @@
 import 'fake-indexeddb/auto';
 import { IDBFactory } from 'fake-indexeddb';
 import { it, describe, expect, beforeEach, afterEach, vi } from 'vitest';
+import { ProllyTreeStore } from 'prolly-tree-store';
 import SharedLib from 'shared-lib';
 import network from 'network';
 import { GlobalState } from 'state';
@@ -303,6 +304,18 @@ describe('Prolly tree storage', () => {
     );
   });
 
+  it('loads a state that was never synced', async () => {
+    const empty = clone(new GlobalState().getLocalState());
+    state.storage.saveDbState(state.getLocalState(), empty);
+    await state.storage.flush();
+    const diff = vi.spyOn(ProllyTreeStore.prototype, 'diff');
+    const saved = await loadFresh();
+    expect(saved.local).toEqual(state.getLocalState());
+    expect(saved.ancestor).toEqual(empty);
+    expect(diff).not.toHaveBeenCalled(); // It would have to look at everything
+    diff.mockRestore();
+  });
+
   it('never combines a local state and ancestor from different saves', async () => {
     const otherTab = new ProllyTreeStorage();
     await otherTab.initialize();
@@ -463,6 +476,50 @@ describe('The setting that turns it on', () => {
     await createBrowserStorage().initialize();
     openUrl('');
     expect(isProllyTreeStorageEnabled()).toEqual(true);
+  });
+
+  it('is on unless it was turned off', () => {
+    localStorage.clear();
+    openUrl('');
+    expect(createBrowserStorage()).toBeInstanceOf(ProllyTreeStorage);
+    openUrl('?prollyTreeStorage=off');
+    expect(createBrowserStorage()).toBeInstanceOf(IndexedDBStorage);
+    openUrl('');
+    expect(createBrowserStorage()).toBeInstanceOf(IndexedDBStorage);
+  });
+
+  it('keeps using the old storage as long as the state can not be moved', async () => {
+    const classic = new IndexedDBStorage();
+    await classic.initialize();
+    const synced = clone(
+      new GlobalState(new StateContainer(mockData)).getLocalState()
+    );
+    const saved = clone(synced);
+    saved.teams[0].name = 'Not synced yet';
+    classic.saveDbState(saved, synced);
+    await classic.flush();
+
+    const open = async () => {
+      const app = new GlobalState(undefined, undefined, createBrowserStorage());
+      app.scheduleSync = () => {};
+      await app.initialize();
+      return app;
+    };
+    const put = vi
+      .spyOn(ProllyTreeStore.prototype, 'put')
+      .mockRejectedValue(new Error('QuotaExceededError'));
+    let app = await open();
+    expect(app.storage).toBeInstanceOf(IndexedDBStorage);
+    expect(app.getLocalState().teams[0].name).toEqual('Not synced yet');
+    app.addTeam('Added');
+    await app.storage.flush();
+    put.mockRestore();
+
+    app = await open();
+    expect(app.storage).toBeInstanceOf(ProllyTreeStorage);
+    expect(app.getLocalState().teams[0].name).toEqual('Not synced yet');
+    expect(app.getAllTeams().map((team) => team.name)).toContain('Added');
+    expect(app.getAncestorState()).toEqual(synced);
   });
 
   it('is remembered after logging out', async () => {

@@ -4,8 +4,8 @@ import { ProllyTreeStorage } from './prolly-tree-storage';
 const SETTING = 'PROLLY_TREE_STORAGE';
 
 /**
- * Whether to use the storage that only saves what changed. Off by default. Add `?prollyTreeStorage=on` to the url to turn it
- * on in this browser, or `=off` to go back. The saved state is moved over either way.
+ * Whether to use the storage that only saves what changed. On by default. Add `?prollyTreeStorage=off` to the url to turn it off
+ * in this browser, or `=on` to turn it on again. The saved state is moved over either way.
  */
 export function isProllyTreeStorageEnabled(): boolean {
   try {
@@ -15,9 +15,9 @@ export function isProllyTreeStorageEnabled(): boolean {
     if (setting === 'on' || setting === 'off') {
       localStorage.setItem(SETTING, setting);
     }
-    return localStorage.getItem(SETTING) === 'on';
+    return localStorage.getItem(SETTING) !== 'off';
   } catch {
-    return false; // No access to localStorage
+    return true; // No access to localStorage
   }
 }
 
@@ -25,4 +25,25 @@ export function createBrowserStorage(): StateStorage {
   return isProllyTreeStorageEnabled()
     ? new ProllyTreeStorage()
     : new IndexedDBStorage();
+}
+
+/**
+ * Opens the storage, and returns the one to use from now on. That's a different one if the saved state couldn't be moved to the given
+ * one, e.g. because there's not enough space. We try again the next time.
+ */
+export async function initializeStorage(
+  storage: StateStorage
+): Promise<StateStorage> {
+  try {
+    await storage.initialize();
+    return storage;
+  } catch (e) {
+    if (!(storage instanceof ProllyTreeStorage) || (await storage.isInUse())) {
+      throw e;
+    }
+    console.error('[PROLLY] Could not start using this storage:', e);
+    const classic = new IndexedDBStorage();
+    await classic.initialize();
+    return classic;
+  }
 }
