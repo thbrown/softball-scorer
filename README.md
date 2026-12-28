@@ -53,6 +53,25 @@ yarn build          # compile client → build/
 yarn start:prod     # serve from build/ on port 8888
 ```
 
+## Practice page (camera hit tracking)
+
+`/practice` measures pitches and hits with the device's camera: launch speed, angle, distance and direction. Everything runs in the browser, and no video leaves the device. The code is in `client/src/hit-tracking`:
+
+| File | Job |
+| --- | --- |
+| `session.ts` | Connects the camera and microphone to the workers |
+| `camera.worker.ts`, `moving-spots.ts` | Reports the small things that moved in each frame, with camera shake removed |
+| `sky.worker.ts`, `sky.ts` | Finds high fly balls on their way back down |
+| `sound.ts` | Hears the crack of the bat |
+| `solver.worker.ts`, `live-solver.ts` | Turns those reports into plays |
+| `paths.ts` | Links spots into the paths of a pitch and a hit |
+| `flight.ts` | Physics: works out the flight from how it looked |
+| `bases.ts` | Works out where the camera is, from pitches, foul lines and bases |
+
+The camera worker's reports are small lists of numbers, so later they could come from other phones.
+
+To try it without a field, choose "Use a saved video". It plays at normal speed and is read as if it were live. Browsers only allow the camera on `https` or `localhost`.
+
 ## CSS
 
 Theme tokens live in `client/src/css/theme.ts`. The `prebuild` hook auto-generates `client/src/css/variables.css` before each build. In dev mode the watcher handles it automatically. To regenerate manually: `yarn generate:css-vars`.

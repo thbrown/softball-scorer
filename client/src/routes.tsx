@@ -18,6 +18,7 @@ import CardPlayerList from 'cards/card-player-list';
 import CardPlayerEdit from 'cards/card-player-edit';
 import CardPlayerSelect from 'cards/card-player-select';
 import CardPlayerStats from 'cards/card-player-stats';
+import CardPractice from 'cards/card-practice';
 import CardReset from 'cards/card-reset';
 import CardSignup from 'cards/card-signup';
 import CardSpray from 'cards/card-spray';
@@ -560,6 +561,9 @@ const routes = {
         />
       );
     },
+  [`${ROUTE_PREFIX}/practice`]: () => {
+    return <CardPractice />;
+  },
   [`${ROUTE_PREFIX}/account`]: () => {
     return <CardAccount />;
   },

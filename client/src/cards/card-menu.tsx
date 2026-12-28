@@ -19,6 +19,7 @@ class CardMenu extends Component<Record<string, never>, CardMenuState> {
   handleTeamsClick: () => void;
   handlePlayersClick: () => void;
   handleOptimizationsClick: () => void;
+  handlePracticeClick: () => void;
   handleDetailsClick: () => void;
   handleLogoutClick: () => void;
   handleLoginClick: () => void;
@@ -44,6 +45,10 @@ class CardMenu extends Component<Record<string, never>, CardMenuState> {
 
     this.handleOptimizationsClick = function () {
       setRoute('/optimizations');
+    };
+
+    this.handlePracticeClick = function () {
+      setRoute('/practice');
     };
 
     this.handleDetailsClick = function () {
@@ -226,6 +231,12 @@ class CardMenu extends Component<Record<string, never>, CardMenuState> {
           onClick={this.handleOptimizationsClick.bind(this)}
         >
           Optimizations
+        </ListButton>
+        <ListButton
+          id="practice"
+          onClick={this.handlePracticeClick.bind(this)}
+        >
+          Practice (beta)
         </ListButton>
         <HrTitle title="Data"></HrTitle>
         {getGlobalState().isSessionValid() ? (

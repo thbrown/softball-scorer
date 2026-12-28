@@ -1642,3 +1642,211 @@ hr {
     transform-origin: left;
   }
 }
+
+/* Practice page */
+.practice-wide {
+  display: block;
+  width: calc(100% - 20px);
+}
+
+.practice-check {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin: 10px;
+  min-height: 44px;
+  color: var(--color-text-dark);
+}
+
+.practice-check input {
+  width: 20px;
+  height: 20px;
+}
+
+.practice-view {
+  position: relative;
+  width: fit-content;
+  max-width: 100%;
+  margin: 0 auto;
+  background: var(--color-black);
+}
+
+.practice-view video {
+  display: block;
+  max-width: 100%;
+  max-height: calc(100vh - 170px);
+  min-height: 120px;
+}
+
+.practice-view.marking {
+  cursor: crosshair;
+  outline: 3px solid #ff2fd0;
+  touch-action: none;
+}
+
+.practice-overlay {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: flex;
+  gap: 16px;
+  padding: 4px 12px;
+  background: rgba(0, 0, 0, 0.6);
+  color: var(--color-white);
+  font-size: 1.75rem;
+  pointer-events: none;
+}
+
+/* As large as it goes, so that taps are exact */
+.practice-view.marking,
+.practice-view.marking video {
+  width: 100%;
+  max-height: none;
+}
+
+.practice-mark {
+  position: absolute;
+  width: 18px;
+  height: 18px;
+  margin: -9px 0 0 -9px;
+  border: 2px solid #e6f23a;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px var(--color-black);
+  pointer-events: none;
+}
+
+.practice-mark span {
+  position: absolute;
+  top: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  white-space: nowrap;
+  font-size: var(--typography-size-small);
+  color: var(--color-white);
+  text-shadow: 0 0 3px var(--color-black), 0 0 3px var(--color-black);
+}
+
+.practice-status {
+  margin: 10px;
+  min-height: 2.5em;
+  color: var(--color-text-dark);
+}
+
+.practice-spots {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 10px;
+}
+
+.practice-spots button {
+  min-height: 44px;
+  padding: 0 12px;
+  border: var(--border);
+  border-radius: var(--border-radius-small);
+  background: var(--color-white);
+  color: var(--color-text-dark);
+  font: inherit;
+  font-size: var(--typography-size-small);
+}
+
+.practice-spots button.set {
+  border-color: var(--color-primary);
+}
+
+.practice-spots button[aria-pressed='true'] {
+  background: var(--color-primary);
+  color: var(--color-text-light);
+}
+
+.practice-latest {
+  display: grid;
+  gap: 8px;
+  margin: 0 10px;
+}
+
+.practice-numbers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 20px;
+  margin: 0 10px;
+}
+
+.practice-latest .practice-numbers {
+  margin: 0;
+}
+
+.practice-number {
+  color: var(--color-text-dark);
+}
+
+.practice-number strong {
+  display: block;
+  font-size: 1.75rem;
+}
+
+.practice-number small {
+  color: var(--color-text-desc);
+}
+
+.practice-picture,
+.practice-field {
+  display: block;
+  width: calc(100% - 20px);
+  max-width: 600px;
+  margin: 10px auto;
+  border-radius: var(--border-radius-small);
+}
+
+.practice-field {
+  background: #164c00;
+}
+
+.practice-list {
+  margin: 10px;
+}
+
+.practice-list button {
+  display: block;
+  width: 100%;
+  min-height: 48px;
+  padding: 8px 10px;
+  border: 0;
+  border-bottom: var(--border);
+  background: none;
+  color: var(--color-text-dark);
+  font: inherit;
+  text-align: left;
+}
+
+.practice-list button[aria-pressed='true'] {
+  background: var(--color-white);
+}
+
+.practice-list b,
+.practice-list span {
+  display: block;
+}
+
+.practice-inputs {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+  margin: 10px;
+}
+
+.practice-inputs label {
+  color: var(--color-text-dark);
+  font-size: var(--typography-size-small);
+}
+
+.practice-inputs input {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 44px;
+  padding: 0 10px;
+  border: var(--border);
+  border-radius: var(--border-radius-small);
+  font-size: 16px;
+}

@@ -202,7 +202,10 @@ export class SoftballServer {
             'https://www.youtube-nocookie.com/', // YouTube Embeds
             'http://localhost:8085/', // For testing optimizer selection locally
           ],
-          mediaSrc: ['data:'], // This is for the noSleep lib, TODO: there might be a way to tighten this up
+          mediaSrc: [
+            'data:', // This is for the noSleep lib, TODO: there might be a way to tighten this up
+            'blob:', // Videos picked on the practice page. They are only read on the device.
+          ],
           imgSrc: [
             "'self'",
             'https://www.google-analytics.com',
