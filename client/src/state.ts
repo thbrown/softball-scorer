@@ -14,7 +14,7 @@ import {
 import StateIndex from 'state-index';
 import StateContainer from 'state-container';
 import { LsMigrationError, LsSchemaVersionError } from './state-errors';
-import { createBrowserStorage } from './browser-storage';
+import { createBrowserStorage, initializeStorage } from './browser-storage';
 import {
   findChanges,
   getChangesFromPatch,
@@ -2186,7 +2186,7 @@ export class GlobalState {
    */
   async initialize(): Promise<void> {
     const load = (async () => {
-      await this.storage.initialize();
+      this.storage = await initializeStorage(this.storage);
       await this.loadLocalState();
     })();
     // If loading fails we still want to be able to get the state from the server

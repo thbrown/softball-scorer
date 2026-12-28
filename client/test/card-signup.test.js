@@ -9,6 +9,7 @@ describe('[UI] Signup', () => {
     const state = getGlobalState();
     const requests = [];
     state._request = async (_method, url, body, _c, _t, isAuthRequest) => {
+      if (url === 'server/sync/tree') return { status: 404 };
       requests.push({ url, body: JSON.parse(body) });
       const status = url === 'server/account/signup' ? 204 : 200;
       state.setStatusBasedOnHttpResponse(status, isAuthRequest);

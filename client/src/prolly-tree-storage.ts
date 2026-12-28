@@ -1,6 +1,7 @@
 import SharedLib, { type TopLevelClient } from 'shared-lib';
 import jsonpatch, { type Operation } from 'fast-json-patch';
-import type { ProllyTreeStore } from 'prolly-tree-store';
+import { ProllyTreeStore } from 'prolly-tree-store';
+import { IndexedDbStorageAdapter } from 'prolly-tree-store/indexeddb';
 import {
   IndexedDBStorage,
   migrateAndValidate,
@@ -78,7 +79,7 @@ export class ProllyTreeStorage implements StateStorage {
 
   async initialize(): Promise<void> {
     await this.classic.open();
-    await this.openStore();
+    this.openStore();
     if (!(await this.getSlot())) {
       // First time using this kind of storage
       const state = await this.classic.loadClassicState();
@@ -90,13 +91,12 @@ export class ProllyTreeStorage implements StateStorage {
     }
   }
 
-  private async openStore(): Promise<void> {
-    // Only downloaded when it's used
-    const [{ ProllyTreeStore }, { IndexedDbStorageAdapter }] =
-      await Promise.all([
-        import('prolly-tree-store'),
-        import('prolly-tree-store/indexeddb'),
-      ]);
+  /** Whether this has the saved state, as opposed to the classic storage */
+  async isInUse(): Promise<boolean> {
+    return !!(await this.getSlot());
+  }
+
+  private openStore(): void {
     this.store = new ProllyTreeStore({
       adapter: new IndexedDbStorageAdapter({ database: DATABASE }),
       initialState: {
@@ -116,7 +116,7 @@ export class ProllyTreeStorage implements StateStorage {
   ): Promise<DbState | undefined> {
     const storage = new ProllyTreeStorage(classic);
     if (!(await storage.getSlot())) return undefined;
-    await storage.openStore();
+    storage.openStore();
     return await storage.getDbState();
   }
 
@@ -328,18 +328,26 @@ export class ProllyTreeStorage implements StateStorage {
     try {
       // They're nearly the same, so only read one of them and apply the differences to that
       const local = await this.store.get(this.key(slot, 'local'));
-      const differences: Operation[] = JSON.parse(
-        await this.store.diff(
-          this.key(slot, 'local'),
-          this.key(slot, 'ancestor')
-        )
-      );
+      const hasSynced = await this.hasSynced(slot);
+      const differences: Operation[] = hasSynced
+        ? JSON.parse(
+            await this.store.diff(
+              this.key(slot, 'local'),
+              this.key(slot, 'ancestor')
+            )
+          )
+        : [];
+      const emptyAncestor = hasSynced
+        ? undefined
+        : await this.store.get(this.key(slot, 'ancestor'));
       if ((await this.getVersion(slot)) !== version) {
         // Another tab saved something in the meantime, so these might not belong together
         return await this.getDbState();
       }
       await letPageRespond();
-      const state = await this.toState(local, differences);
+      const state = emptyAncestor
+        ? this.toUnsyncedState(local, emptyAncestor)
+        : await this.toState(local, differences);
       if ((local as Json)._metadata._version === state.local.metadata.version) {
         this.knownVersion = version;
         this.knownAncestor = state.ancestor;
@@ -384,6 +392,28 @@ export class ProllyTreeStorage implements StateStorage {
       );
     }
     return { local, ancestor };
+  }
+
+  /** If there's an account that's not just what the app starts with */
+  private async hasSynced(slot: Slot): Promise<boolean> {
+    const key = this.key(slot, 'ancestor');
+    const orders = await Promise.all(
+      ['teams', 'players', 'optimizations'].map((name) =>
+        this.read(key, `/_${name}/&order`)
+      )
+    );
+    return orders.some((order) => order !== undefined);
+  }
+
+  /** Everything is different here (e.g. without an account), so finding the differences would only take longer */
+  private toUnsyncedState(storedLocal: Json, storedAncestor: Json): DbState {
+    const state = {
+      local: fromStored(storedLocal) as TopLevelClient,
+      ancestor: fromStored(storedAncestor) as TopLevelClient,
+    };
+    migrateAndValidate(state.local);
+    migrateAndValidate(state.ancestor);
+    return state;
   }
 
   async getAncestorHash(ancestor: TopLevelClient): Promise<string | null> {
