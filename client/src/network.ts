@@ -21,9 +21,20 @@ const exp = {
     url: string,
     body?: string,
     controller?: AbortController,
-    overrideTimeout?: number
+    overrideTimeout?: number,
+    onUploadProgress?: (bytes: number) => void
   ): Promise<NetworkResponse<T>> {
     url = exp.getServerUrl(url);
+
+    if (onUploadProgress && body !== undefined) {
+      return await upload<T>(
+        method,
+        url,
+        body,
+        onUploadProgress,
+        overrideTimeout ?? FETCH_TIMEOUT
+      );
+    }
 
     return await requestInternal<T>(
       method,
@@ -37,6 +48,54 @@ const exp = {
   getServerUrl: function (path: string): string {
     return window.location.origin + '/' + path;
   },
+};
+
+/**
+ * For large requests. fetch can't tell how much has been sent.
+ *
+ * @param timeout How long there may be no progress. On a slow connection the whole request can take a lot longer.
+ */
+const upload = async <T>(
+  method: string,
+  url: string,
+  body: string,
+  onProgress: (bytes: number) => void,
+  timeout: number
+): Promise<NetworkResponse<T>> => {
+  const response = await new Promise<NetworkResponse<T>>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    let timer: ReturnType<typeof setTimeout>;
+    const restartTimer = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        xhr.abort();
+        reject(new Error('Request timed out ' + url));
+      }, timeout);
+    };
+    xhr.upload.onprogress = (event) => {
+      restartTimer();
+      onProgress(event.loaded);
+    };
+    xhr.onprogress = restartTimer;
+    xhr.onloadend = () => clearTimeout(timer);
+    xhr.onerror = () =>
+      reject(new Error('Something went wrong during the request: ' + url));
+    xhr.onload = () => {
+      let data: T | undefined;
+      try {
+        data = xhr.responseText ? JSON.parse(xhr.responseText) : undefined;
+      } catch (e) {
+        console.log(e, xhr.status);
+      }
+      resolve({ status: xhr.status, body: data });
+    };
+    xhr.open(method, url);
+    xhr.setRequestHeader('content-type', 'application/json');
+    restartTimer();
+    xhr.send(body);
+  });
+  console.log('[NET] Upload Complete', url, response.status);
+  return response;
 };
 
 const requestInternal = async function <T = unknown>(
