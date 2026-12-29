@@ -1,5 +1,6 @@
 import expose from 'expose';
 import { ROUTE_PREFIX } from 'routes';
+import { trackPage } from 'analytics';
 
 const urlStack: string[] = ['/'];
 let onGoBack: (url: string) => void = () => {};
@@ -16,6 +17,7 @@ export function setRoute(path: string, skipHistory?: boolean) {
       setUrl(ROUTE_PREFIX + path);
     }
   }
+  trackPage(path);
   expose.set_state('router', {
     path: ROUTE_PREFIX + path,
   });

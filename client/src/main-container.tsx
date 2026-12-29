@@ -7,7 +7,7 @@ import CardLoading from 'cards/card-loading';
 import DataContainer from 'elements/data-container';
 import SyncProgressBar from 'elements/sync-progress-bar';
 import { Dialog } from 'dialog';
-import config from './config';
+import { startAnalytics } from 'analytics';
 
 const noSleep = new window.NoSleep();
 
@@ -120,42 +120,7 @@ export default class MainContainer extends expose.Component<MainContainerProps, 
         getGlobalState().setAddToHomescreenPrompt(e);
       });
 
-      // Analytics
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const configAny = config as any;
-      let trackingId =
-        configAny.analytics && configAny.analytics.trackingId
-          ? configAny.analytics.trackingId
-          : undefined;
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const w = window as any;
-      w.ga =
-        w.ga ||
-        function () {
-          (w.ga.q = w.ga.q || []).push(arguments);
-        };
-      w.ga.l = +new Date();
-      w.ga('create', trackingId, 'auto');
-      w.ga('require', 'urlChangeTracker');
-      w.ga('require', 'cleanUrlTracker', {
-        stripQuery: true,
-        indexFilename: 'index.html',
-        trailingSlash: 'remove',
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        urlFieldsFilter: function (fieldsObj: any, parseUrl: any) {
-          fieldsObj.page = parseUrl(fieldsObj.page)
-            .pathname.replace(/teams\/[a-zA-Z0-9]{14}/, 'teams/<team-id>')
-            .replace(/player\/[a-zA-Z0-9]{14}/, 'player/<player-id>')
-            .replace(/games\/[a-zA-Z0-9]{14}/, 'games/<game-id>')
-            .replace(
-              /plateAppearances\/[a-zA-Z0-9]{14}/,
-              'plateAppearances/<pa-id>'
-            )
-            .replace(/players\/[a-zA-Z0-9]{14}/, 'players/<player-id>');
-          return fieldsObj;
-        },
-      });
-      w.ga('send', 'pageview');
+      startAnalytics();
 
       // Sync on first load
       setTimeout(() => {
