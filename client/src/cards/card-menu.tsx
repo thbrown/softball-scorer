@@ -299,9 +299,6 @@ class CardMenu extends Component<Record<string, never>, CardMenuState> {
         >
           Version {import.meta.env.VITE_APP_VERSION}
         </div>
-        <div style={{ textAlign: 'center', fontSize: 'small' }}>
-          <a href="/metrics-privacy.html">Privacy</a>
-        </div>
       </Card>
     );
   }
