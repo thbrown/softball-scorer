@@ -166,6 +166,16 @@ export class SoftballServer {
         hsts: false, // Don't require HTTP Strict Transport Security (https) locally, nginx will set this header to true in production
       })
     );
+    // Where the browser can load things from. Anything that's not listed is blocked and reported to /server/report-violation.
+    const RECAPTCHA = [
+      'https://www.google.com/recaptcha/',
+      'https://www.gstatic.com/recaptcha/',
+    ];
+    const ANALYTICS = [
+      'https://*.googletagmanager.com',
+      'https://*.google-analytics.com',
+      'https://*.analytics.google.com',
+    ];
     app.use(
       // CSP
       helmet.contentSecurityPolicy({
@@ -182,21 +192,17 @@ export class SoftballServer {
           fontSrc: ["'self'", 'https://fonts.gstatic.com'],
           scriptSrc: [
             "'self'",
-            'https://www.google.com/recaptcha/api.js',
-            'https://www.gstatic.com/recaptcha/',
-            'https://www.google-analytics.com', // JSONP issues here? https://csp-evaluator.withgoogle.com/
-            "'sha256-OHGELEzahSNrwMFzyUN05OBpNq1AOUmN5hPgB+af9p0='", // Google Analytics inline
-            "'sha256-at/O9nqHPhIYutoNh7ehr92tZ3kWDuKEP4duFZjXkLA='", // Service-worker registration in index.html
-            "'unsafe-eval'", // TODO: the stats page and some other things complain about missing this but it still works.
+            "'unsafe-eval'", // The app doesn't start without this, ajv uses it to validate our schemas
+            ...RECAPTCHA,
+            ...ANALYTICS,
           ],
           connectSrc: [
             "'self'",
-            'https://fonts.googleapis.com/css',
+            'https://fonts.googleapis.com', // The service worker downloads these itself
             'https://fonts.gstatic.com',
-            'https://www.gstatic.com/recaptcha/',
-            'https://www.google.com/recaptcha/api.js',
-            'https://www.google-analytics.com',
             'https://i.ytimg.com',
+            ...RECAPTCHA,
+            ...ANALYTICS,
           ],
           frameSrc: [
             'https://www.google.com/', // ReCapcha
@@ -208,8 +214,7 @@ export class SoftballServer {
           mediaSrc: ['data:'], // This is for the noSleep lib, TODO: there might be a way to tighten this up
           imgSrc: [
             "'self'",
-            'https://www.google-analytics.com',
-            'https://stats.g.doubleclick.net',
+            ...ANALYTICS,
             'https://i.ytimg.com', // YouTube thumbnails
             'https://yt3.ggpht.com', // More YouTube thumbnails
           ],
