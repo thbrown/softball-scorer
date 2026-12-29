@@ -50,7 +50,7 @@ export interface TreeSyncResponse {
   baseHash?: string | null;
   /** If there's more, send this back as `page.after` */
   next?: string | null;
-  /** What wasn't applied, see Resolution in conflicts.ts. Missing if there's nothing. */
+  /** What wasn't applied, see Resolution in conflicts.ts. Only if the client asked for it. */
   rejected?: string[];
   restore?: string[];
 }

@@ -277,7 +277,10 @@ describe('Syncing by root hash', { timeout: 60000 }, () => {
       phone.updatePlateAppearanceResult(second, 'HRo');
       laptop.updatePlateAppearanceResult(first, 'Out');
       await syncAll(laptop, phone);
-      expect(messages(phone)).toHaveLength(2);
+      expect(messages(phone)).toEqual([
+        'Plate appearance of Al in game "Tigers": result is now "Out". You had "2B".',
+        expect.stringContaining('location was also changed'),
+      ]);
       await expectAllInSync();
       const [a, b] = getGame(laptop).plateAppearances;
       expect(a.result).toEqual('Out');
@@ -290,7 +293,7 @@ describe('Syncing by root hash', { timeout: 60000 }, () => {
       laptop.addPlateAppearance(player.id, game.id);
       await syncAll(laptop, phone);
       expect(messages(phone)).toEqual([
-        'Game "Tigers" wasn\'t deleted, because someone else changed it.',
+        'Game "Tigers" wasn\'t deleted, because it was changed on another device.',
       ]);
       await expectAllInSync();
       expect(getGame(phone).plateAppearances).toHaveLength(4);
@@ -321,7 +324,7 @@ describe('Syncing by root hash', { timeout: 60000 }, () => {
       laptop.removeGame(game.id);
       await syncAll(laptop, phone);
       expect(messages(phone)).toEqual([
-        expect.stringContaining('was deleted by someone else'),
+        expect.stringContaining('was deleted on another device'),
       ]);
       await expectAllInSync();
       expect(getGame(phone)).toBeFalsy();
@@ -405,7 +408,7 @@ describe('Syncing by root hash', { timeout: 60000 }, () => {
       laptop.setGameLineup(game.id, [b, a, c]);
       await syncAll(laptop, phone);
       expect(messages(phone)).toEqual([
-        expect.stringContaining('the order of the lineup was changed'),
+        expect.stringContaining('the order of the lineup was also changed'),
       ]);
       await expectAllInSync();
       expect(getGame(phone).lineup).toEqual([b, a, c]);

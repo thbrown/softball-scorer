@@ -60,21 +60,22 @@ const hasSameOrder = (a?: Item[], b?: Item[]) => {
 /** Follows a pointer, and returns the innermost item, its description, and which field of it the pointer is to (if any) */
 const resolve = (state: TopLevelClient, pointer: string) => {
   let item: Item = state;
-  let listName = '';
+  let label = '';
   const segments = getSegments(pointer);
   let i = 0;
   while (/^[$#]/.test(segments[i + 1] ?? '')) {
-    listName = segments[i].substring(1);
+    const listName = segments[i].substring(1);
     item = item && findItem(item[listName], segments[i + 1]);
+    const type = toSingular(listName);
+    const name = item?.name ?? item?.opponent;
+    const player = state.players.find((v) => v.id === item?.playerId);
+    if (name) label = `${type} "${name}"`;
+    else label = `${type}${player ? ` of ${player.name}` : ''} in ${label}`;
     i += 2;
   }
-  const name =
-    item?.name ??
-    item?.opponent ??
-    state.players.find((player) => player.id === item?.playerId)?.name;
   return {
     item,
-    label: capitalize(toSingular(listName)) + (name ? ` "${name}"` : ''),
+    label: capitalize(label),
     field: segments[i]?.substring(1) as string | undefined,
     isOrder: segments[i + 1] === '&order',
   };
@@ -85,7 +86,7 @@ const toText = (value: unknown) =>
   typeof value === 'string' && value !== '' ? `"${value}"` : undefined;
 
 /**
- * Explains which changes weren't saved because someone else changed the same thing.
+ * Explains which changes weren't saved because the same thing was changed on another device, by someone else or the same user.
  *
  * @param before What the user's changes are based on
  * @param sent With the user's changes
@@ -103,12 +104,12 @@ export const describeConflicts = (
     const what = `${label && label + ': '}${toWords(name)}`;
     return theirs && yours
       ? `${what} is now ${theirs}. You had ${yours}.`
-      : `${what} was changed by someone else too, so your change wasn't saved.`;
+      : `${what} was also changed on another device, so your change wasn't saved.`;
   };
 
   const messages = restore.map(
     (pointer) =>
-      `${resolve(sent, pointer).label} was deleted by someone else, but you added to it, so it's back.`
+      `${resolve(sent, pointer).label} was deleted on another device, but you added to it, so it's back.`
   );
   for (const pointer of rejected) {
     const old = resolve(before, pointer);
@@ -118,17 +119,17 @@ export const describeConflicts = (
       const wasReordered = !hasSameOrder(old.item?.[field!], yours?.[field!]);
       if (!theirs || !wasReordered) continue; // The positions only changed because something was added or removed
       messages.push(
-        `${label && label + ': '}the order of the ${toWords(field!)} was changed by someone else too, so yours wasn't saved.`
+        `${label && label + ': '}the order of the ${toWords(field!)} was also changed on another device, so yours wasn't saved.`
       );
     } else if (!theirs) {
       messages.push(
-        `${old.label} was deleted by someone else, so your changes to it weren't saved.`
+        `${old.label} was deleted on another device, so your changes to it weren't saved.`
       );
     } else if (field) {
       messages.push(describeField(label, field, theirs, yours));
     } else if (!yours) {
       messages.push(
-        `${label} wasn't deleted, because someone else changed it.`
+        `${label} wasn't deleted, because it was changed on another device.`
       );
     } else {
       for (const name of Object.keys({ ...old.item, ...yours })) {

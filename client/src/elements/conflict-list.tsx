@@ -6,7 +6,10 @@ const MAX_ITEMS = 10;
 export default function ConflictList({ messages }: { messages: string[] }) {
   return (
     <div id="sync-conflicts">
-      <div>Someone else made changes to the same things as you:</div>
+      <div>
+        Some of your changes affected things that were also changed on another
+        device:
+      </div>
       <ul style={{ paddingLeft: '20px', textAlign: 'left' }}>
         {messages.slice(0, MAX_ITEMS).map((message) => (
           <li key={message} style={{ marginBottom: '8px' }}>
