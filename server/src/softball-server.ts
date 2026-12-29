@@ -171,11 +171,6 @@ export class SoftballServer {
       'https://www.google.com/recaptcha/',
       'https://www.gstatic.com/recaptcha/',
     ];
-    const ANALYTICS = [
-      'https://*.googletagmanager.com',
-      'https://*.google-analytics.com',
-      'https://*.analytics.google.com',
-    ];
     app.use(
       // CSP
       helmet.contentSecurityPolicy({
@@ -194,7 +189,6 @@ export class SoftballServer {
             "'self'",
             "'unsafe-eval'", // The app doesn't start without this, ajv uses it to validate our schemas
             ...RECAPTCHA,
-            ...ANALYTICS,
           ],
           connectSrc: [
             "'self'",
@@ -202,7 +196,6 @@ export class SoftballServer {
             'https://fonts.gstatic.com',
             'https://i.ytimg.com',
             ...RECAPTCHA,
-            ...ANALYTICS,
           ],
           frameSrc: [
             'https://www.google.com/', // ReCapcha
@@ -214,7 +207,6 @@ export class SoftballServer {
           mediaSrc: ['data:'], // This is for the noSleep lib, TODO: there might be a way to tighten this up
           imgSrc: [
             "'self'",
-            ...ANALYTICS,
             'https://i.ytimg.com', // YouTube thumbnails
             'https://yt3.ggpht.com', // More YouTube thumbnails
           ],
