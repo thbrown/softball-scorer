@@ -104,7 +104,7 @@ export default class OptimizationComputeLocal
 
     // Begin the estimate and wait for to finish
     const response = await got.post(PAUSE_URL, {
-      json: { i: optimizationId, PASSWORD: this.configParams.password },
+      json: { n: optimizationId, PASSWORD: this.configParams.password },
     });
 
     if (response.statusCode === 200) {
