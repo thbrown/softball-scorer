@@ -7,7 +7,6 @@ import CardLoading from 'cards/card-loading';
 import DataContainer from 'elements/data-container';
 import SyncProgressBar from 'elements/sync-progress-bar';
 import { Dialog } from 'dialog';
-import { startAnalytics } from 'analytics';
 
 const noSleep = new window.NoSleep();
 
@@ -119,8 +118,6 @@ export default class MainContainer extends expose.Component<MainContainerProps, 
         // Stash the event so it can be triggered later.
         getGlobalState().setAddToHomescreenPrompt(e);
       });
-
-      startAnalytics();
 
       // Sync on first load
       setTimeout(() => {

@@ -8,9 +8,6 @@ const config = {
   network: {
     timeout: 10000,
   },
-  analytics: {
-    trackingId: undefined,
-  },
   optimizerGallery: {
     baseUrl: 'https://optimizers.softball.app/',
     indexUrl: 'https://optimizers.softball.app/',
