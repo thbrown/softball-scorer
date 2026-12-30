@@ -5,6 +5,7 @@ import os from 'os';
 import path from 'path';
 import { it, describe, expect, beforeEach, afterEach, vi } from 'vitest';
 import SharedLib from 'shared-lib';
+import dialog from 'dialog';
 import { GlobalState } from 'state';
 import { ProllyTreeStorage } from '../src/prolly-tree-storage';
 import AccountStorage, {
@@ -120,19 +121,43 @@ describe('Syncing by root hash', { timeout: 60000 }, () => {
     let seed = 3;
     const random = (n) => (seed = (seed * 48271) % 2147483647) % n;
     const pick = (list) => list[random(list.length || 1)];
+    // Only what someone deleted on purpose may be gone at the end
+    const added = new Set();
+    const mayBeGone = new Set();
+    const remove = (games, run) => {
+      for (const { plateAppearances } of games) {
+        for (const { id } of plateAppearances) mayBeGone.add(id);
+      }
+      run();
+    };
     const edit = (client) => {
       const { teams, players } = client.getLocalState();
       const team = pick(teams);
       const game = team && pick(team.games);
       const pa = game && pick(game.plateAppearances);
+      const addToGame = () => {
+        if (!game) return;
+        const { id } = client.addPlateAppearance(pick(players).id, game.id);
+        added.add(id);
+      };
       const edits = [
         () => client.addTeam(`T${seed}`),
         () => team && client.addGame(team.id, `G${seed}`),
-        () => game && client.removeGame(game.id),
-        () => random(5) === 0 && team && client.removeTeam(team.id),
-        () => game && client.addPlateAppearance(pick(players).id, game.id),
+        () => game && remove([game], () => client.removeGame(game.id)),
+        () =>
+          random(5) === 0 &&
+          team &&
+          remove(team.games, () => client.removeTeam(team.id)),
+        addToGame,
+        addToGame,
+        addToGame,
+        () => team && client.addGame(team.id, `H${seed}`),
         () => pa && client.updatePlateAppearanceResult(pa, '2B'),
-        () => pa && client.removePlateAppearance(pa.id),
+        () =>
+          pa &&
+          remove([{ plateAppearances: [pa] }], () =>
+            client.removePlateAppearance(pa.id)
+          ),
         () => client.addPlayer(`P${seed}`, 'F'),
         () => game && client.setGameLineup(game.id, [pick(players).id]),
         () =>
@@ -172,6 +197,222 @@ describe('Syncing by root hash', { timeout: 60000 }, () => {
     }
     for (const client of clients) await expectInSync(client);
     expect(downloads()).toHaveLength(clients.length);
+
+    const { teams } = await getServerState();
+    const kept = new Set(
+      teams.flatMap((team) =>
+        team.games.flatMap((game) => game.plateAppearances.map((pa) => pa.id))
+      )
+    );
+    const lost = [...added].filter((id) => !kept.has(id) && !mayBeGone.has(id));
+    expect(added.size).toBeGreaterThan(20);
+    expect(lost).toEqual([]);
+  });
+
+  describe('when someone else changed the same thing', () => {
+    let phone, laptop, game, player;
+    const messages = (client) => client.conflictMessages.splice(0);
+    const getGame = (client) => client.getGame(game.id);
+    const syncAll = async (...clients) => {
+      for (const client of clients) expect(await client.sync()).toEqual(200);
+    };
+    const expectAllInSync = async () => {
+      await syncAll(phone, laptop);
+      await expectInSync(phone);
+      await expectInSync(laptop);
+    };
+
+    beforeEach(async () => {
+      // Leaves the messages where we can look at them
+      vi.spyOn(dialog, 'is_visible').mockReturnValue(true);
+      phone = await openApp('phone');
+      laptop = await openApp('laptop');
+      await phone.sync();
+      player = phone.addPlayer('Al', 'M');
+      const team = phone.addTeam('Team');
+      game = phone.addGame(team.id, 'Tigers');
+      for (let i = 0; i < 3; i++) phone.addPlateAppearance(player.id, game.id);
+      await syncAll(phone, laptop);
+    });
+    afterEach(() => vi.restoreAllMocks());
+
+    it('keeps the first change to a value, however old the second one is', async () => {
+      phone.replacePlayer(player.id, { ...player, name: 'Alan' });
+      phone.addPlayer('New', 'F');
+      laptop.replacePlayer(player.id, { ...player, name: 'Al B', gender: 'F' });
+      await syncAll(laptop);
+      // The server doesn't remember what the phone has anymore
+      const storage = path.join(directory, 'tree');
+      for (const file of fs.readdirSync(storage, { recursive: true })) {
+        if (String(file).includes('device-')) {
+          fs.rmSync(path.join(storage, String(file)), { recursive: true });
+        }
+      }
+      server = withAccountStorage(
+        new DatabaseCallsFileSystem(path.join(directory, 'database')),
+        new AccountStorage(new FileStorageAdapter(storage))
+      );
+
+      await syncAll(phone);
+      expect(messages(phone)).toEqual([
+        'Player "Al B": name is now "Al B". You had "Alan".',
+      ]);
+      await expectAllInSync();
+      const { players } = phone.getLocalState();
+      expect(players.map((p) => p.name)).toEqual(
+        expect.arrayContaining(['Al B', 'New'])
+      );
+
+      // Now that they've seen it, they can change it
+      phone.replacePlayer(player.id, { ...player, name: 'Alan' });
+      await expectAllInSync();
+      expect(laptop.getPlayer(player.id).name).toEqual('Alan');
+      expect([...messages(phone), ...messages(laptop)]).toEqual([]);
+    });
+
+    it('does not mix two changes to one plate appearance, but keeps the ones to others', async () => {
+      const [first, second] = getGame(phone).plateAppearances;
+      phone.updatePlateAppearanceResult(first, '2B');
+      phone.updatePlateAppearanceLocation(first, [1, 1]);
+      phone.updatePlateAppearanceResult(second, 'HRo');
+      laptop.updatePlateAppearanceResult(first, 'Out');
+      await syncAll(laptop, phone);
+      expect(messages(phone)).toEqual([
+        'Plate appearance of Al in game "Tigers": result is now "Out". You had "2B".',
+        expect.stringContaining('location was also changed'),
+      ]);
+      await expectAllInSync();
+      const [a, b] = getGame(laptop).plateAppearances;
+      expect(a.result).toEqual('Out');
+      expect(a.location).toEqual(first.location);
+      expect(b.result).toEqual('HRo');
+    });
+
+    it('does not delete something that was changed', async () => {
+      phone.removeGame(game.id);
+      laptop.addPlateAppearance(player.id, game.id);
+      await syncAll(laptop, phone);
+      expect(messages(phone)).toEqual([
+        'Game "Tigers" wasn\'t deleted, because it was changed on another device.',
+      ]);
+      await expectAllInSync();
+      expect(getGame(phone).plateAppearances).toHaveLength(4);
+
+      phone.removeGame(game.id);
+      await expectAllInSync();
+      expect(getGame(laptop)).toBeFalsy();
+    });
+
+    it('restores a deleted game that someone added to, also if two people did', async () => {
+      const tablet = await openApp('tablet');
+      await tablet.sync();
+      const ids = [phone, tablet].map(
+        (client) => client.addPlateAppearance(player.id, game.id).id
+      );
+      laptop.removeGame(game.id);
+      await syncAll(laptop, phone, tablet, phone);
+      expect(messages(phone)).toHaveLength(1);
+      await expectAllInSync();
+      const all = getGame(laptop).plateAppearances;
+      expect(all.map((pa) => pa.id)).toEqual(expect.arrayContaining(ids));
+      expect(all).toHaveLength(5);
+    });
+
+    it('does not restore a deleted game for a change to something in it', async () => {
+      const [pa] = getGame(phone).plateAppearances;
+      phone.updatePlateAppearanceResult(pa, '2B');
+      laptop.removeGame(game.id);
+      await syncAll(laptop, phone);
+      expect(messages(phone)).toEqual([
+        expect.stringContaining('was deleted on another device'),
+      ]);
+      await expectAllInSync();
+      expect(getGame(phone)).toBeFalsy();
+    });
+
+    it('does not mistake its own changes for those of someone else', async () => {
+      const [pa] = getGame(phone).plateAppearances;
+      phone.updatePlateAppearanceResult(pa, '1B');
+      const newId = phone.addPlateAppearance(player.id, game.id).id;
+      onResponse = () => {
+        throw new Error('-1');
+      };
+      expect(await phone.sync()).toEqual(-1);
+      onResponse = () => {};
+      phone.updatePlateAppearanceResult(
+        getGame(phone).plateAppearances[0],
+        '3B'
+      );
+      phone.updatePlateAppearanceResult(
+        getGame(phone).plateAppearances.find((v) => v.id === newId),
+        '2B'
+      );
+      await expectAllInSync();
+      expect(messages(phone)).toEqual([]);
+      const results = getGame(laptop).plateAppearances.map((v) => v.result);
+      expect(results).toHaveLength(4);
+      expect([results[0], results[3]]).toEqual(['3B', '2B']);
+    });
+
+    it('has the same rules for edits that are made during the sync', async () => {
+      const [first] = getGame(phone).plateAppearances;
+      laptop.updatePlateAppearanceResult(first, 'Out');
+      await syncAll(laptop);
+      onRequest = () => {
+        onRequest = () => {};
+        phone.updatePlateAppearanceResult(first, '2B');
+      };
+      await syncAll(phone);
+      expect(messages(phone)).toHaveLength(1);
+      expect(getGame(phone).plateAppearances[0].result).toEqual('Out');
+
+      laptop.removeGame(game.id);
+      await syncAll(laptop);
+      let added;
+      onRequest = () => {
+        onRequest = () => {};
+        added = phone.addPlateAppearance(player.id, game.id);
+      };
+      await syncAll(phone);
+      expect(messages(phone)).toHaveLength(1);
+      await expectAllInSync();
+      const ids = getGame(laptop).plateAppearances.map((pa) => pa.id);
+      expect(ids).toHaveLength(4);
+      expect(ids).toContain(added.id);
+    });
+
+    it('combines changes that do not affect each other', async () => {
+      const added = [phone, laptop].map(
+        (client) => client.addPlateAppearance(player.id, game.id).id
+      );
+      const [first] = getGame(phone).plateAppearances;
+      phone.removePlateAppearance(first.id); // Moves the others up
+      phone.setScoreAdjustment(getGame(phone), 1, 1, 'scoreThem');
+      laptop.setScoreAdjustment(getGame(laptop), 2, 1, 'scoreThem');
+      await syncAll(laptop, phone);
+      await expectAllInSync();
+      const { plateAppearances, scoreThem } = getGame(laptop);
+      const ids = plateAppearances.map((pa) => pa.id);
+      expect(ids).toHaveLength(4);
+      expect(ids).toEqual(expect.arrayContaining(added));
+      expect(scoreThem).toEqual({ 1: 1, 2: 1 });
+      expect(messages(phone)).toEqual([]);
+    });
+
+    it('keeps the first of two changes to the order of a lineup', async () => {
+      const ids = ['A', 'B', 'C'].map((name) => phone.addPlayer(name, 'F').id);
+      phone.setGameLineup(game.id, ids);
+      await syncAll(phone, laptop);
+      const [a, b, c] = ids;
+      phone.setGameLineup(game.id, [c, b, a]);
+      laptop.setGameLineup(game.id, [b, a, c]);
+      await syncAll(laptop, phone);
+      expect(messages(phone)).toEqual([
+        expect.stringContaining('the order of the lineup was also changed'),
+      ]);
+      await expectAllInSync();
+      expect(getGame(phone).lineup).toEqual([b, a, c]);
+    });
   });
 
   describe('of a large account', () => {

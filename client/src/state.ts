@@ -1,6 +1,8 @@
+import { createElement } from 'react';
 import network, { type NetworkResponse } from 'network';
 import { createDraft, finishDraft, isDraft } from 'immer';
 import type { Operation } from 'fast-json-patch';
+import type { Resolution } from 'shared-lib/utils/conflicts';
 import SharedLib from 'shared-lib';
 import results, { type PlateAppearanceResult } from 'plate-appearance-results';
 import {
@@ -26,10 +28,13 @@ import {
 import { MIN_SIZE_TO_SHOW, SyncProgressStore } from './sync-progress';
 import {
   DownloadTracker,
+  type Conflicts,
   getTreeChanges,
   syncTree,
   TreeSyncUnavailableError,
 } from './tree-sync';
+import { describeConflicts, removeItems } from './sync-conflicts';
+import ConflictList from 'elements/conflict-list';
 import dialog from 'dialog';
 import {
   InMemoryStorage,
@@ -76,6 +81,7 @@ const SYNC_DELAY_MS = 10000;
 const SYNC_TIMEOUT_MS = 60000; // Syncs can be much larger than other requests
 // Anything larger is sent in several syncs. The server accepts more (32 MB), for items that are larger than this on their own.
 const MAX_UPLOAD_SIZE = 4 * 1024 * 1024;
+const MAX_UNCONFIRMED_STATES = 5;
 
 /**
  * Give the page a chance to respond between expensive steps. Skipped when the page is hidden: nobody is waiting on it,
@@ -119,6 +125,17 @@ interface SyncResult {
   received?: Operation[];
   /** What the root hash of the new ancestor should be, if that's how we synced */
   hash?: string;
+  /** What the server didn't accept */
+  conflicts?: Conflicts;
+}
+
+/** The new local state after a sync */
+interface MergedEdits {
+  /** The local state that this is made from. If there's a newer one now, this can't be used anymore. */
+  from: TopLevelClient;
+  state: TopLevelClient;
+  /** Which edits made during the sync weren't kept */
+  conflicts?: Conflicts;
 }
 
 export interface StatsObject {
@@ -196,6 +213,12 @@ export class GlobalState {
   canSyncTree = true; // Until we find out that the server doesn't support it
   editCount: number;
   maxUploadSize: number;
+  /** What we sent since the last sync that worked, in case the server got it but its response got lost */
+  unconfirmedStates: TopLevelClient[] = [];
+
+  /** What to tell the user about changes that weren't saved */
+  conflictMessages: string[] = [];
+
   syncProgress = new SyncProgressStore();
   uploadedSize = 0; // By the syncs before this one, if it takes several to upload everything
   downloads = new DownloadTracker((progress) =>
@@ -374,13 +397,19 @@ export class GlobalState {
         isTreeSync && !fullSync
           ? await this.storage.getAncestorHash!(ancestorState)
           : null;
+      const unconfirmed = this.unconfirmedStates;
+      this.unconfirmedStates = [
+        ...unconfirmed.slice(-MAX_UNCONFIRMED_STATES + 1),
+        stateToSync,
+      ];
       const result: SyncResult = isTreeSync
         ? await syncTree(
             (body) => this._sendTreeRequest(body, onUploadProgress),
             ancestorState,
             ancestorHash,
             patch,
-            this.downloads
+            this.downloads,
+            unconfirmed
           )
         : await this._syncRegularly(
             stateToSync,
@@ -394,8 +423,12 @@ export class GlobalState {
       // There must be no pauses between checking this and applying the response.
       const wasReplaced = () =>
         this.LOCAL_DB_STATE_CONT.replaceCount !== replaceCount;
+      let merged: MergedEdits;
+      do {
+        merged = await this._mergeEditsDuringSync(stateToSync, result);
+      } while (merged.from !== this.getLocalState()); // Edited in the meantime
       if (wasReplaced()) return await this._retrySync(200, fullSync);
-      this._applySyncResult(stateToSync, patch, result);
+      this._applySyncResult(stateToSync, patch, result, merged);
       ({ replaceCount } = this.LOCAL_DB_STATE_CONT); // We just did that ourselves
 
       if (isTreeSync && !(await this._isAncestorSavedAs(result.hash))) {
@@ -413,8 +446,12 @@ export class GlobalState {
           result.hash!,
           this.downloads
         );
+        changes.conflicts = result.conflicts;
+        do {
+          merged = await this._mergeEditsDuringSync(stateToSync, changes);
+        } while (merged.from !== this.getLocalState());
         if (wasReplaced()) return await this._retrySync(200, fullSync);
-        this._applySyncResult(stateToSync, patch, changes);
+        this._applySyncResult(stateToSync, patch, changes, merged);
         if (!(await this._isAncestorSavedAs(changes.hash))) {
           throw new Error('-2');
         }
@@ -422,7 +459,10 @@ export class GlobalState {
 
       this.uploadedSize = isPartial ? this.uploadedSize + pageSize : 0;
       if (!isPartial) this.syncProgress.set(undefined);
-      return await this._finishSyncOrContinue(200, isPartial);
+      this._showConflicts(result.conflicts, ancestorState, stateToSync);
+      this._showConflicts(merged.conflicts, stateToSync, merged.from);
+      const hasMoreToSend = isPartial || !!result.conflicts?.restore.length;
+      return await this._finishSyncOrContinue(200, hasMoreToSend);
     } catch (err) {
       this.syncProgress.set(undefined);
       // We might be able to re-try some problems, like if the network is temporarily out
@@ -651,17 +691,81 @@ export class GlobalState {
     return onProgress;
   }
 
+  /** Tells the user which of their changes weren't saved */
+  _showConflicts(
+    conflicts: Conflicts | undefined,
+    before: TopLevelClient,
+    sent: TopLevelClient
+  ): void {
+    if (!conflicts) return;
+    this.conflictMessages.push(
+      ...describeConflicts(conflicts, before, sent, this.getAncestorState())
+    );
+    const show = () => {
+      if (this.conflictMessages.length === 0) return;
+      if (dialog.is_visible()) {
+        // Don't replace something that the user is in the middle of
+        setTimeout(show, 1000);
+        return;
+      }
+      const messages = this.conflictMessages;
+      this.conflictMessages = [];
+      dialog.show_notification(createElement(ConflictList, { messages }));
+    };
+    show();
+  }
+
   /** Also true if we can't tell */
   async _isAncestorSavedAs(hash?: string): Promise<boolean> {
     const saved = await this.storage.getAncestorHash!(this.getAncestorState());
     return saved === null || saved === hash;
   }
 
+  /**
+   * Applies the edits that were made since we made the copy that we sent to what we got from the server. Conflicts are handled like the
+   * server does.
+   */
+  async _mergeEditsDuringSync(
+    stateToSync: TopLevelClient,
+    { ancestor, conflicts }: SyncResult
+  ): Promise<MergedEdits> {
+    const localState = this.getLocalState();
+    // The local state is already correct if what we sent is the new ancestor
+    if (!ancestor) return { from: localState, state: localState };
+
+    // Items that have to be restored count as added since then
+    const restore = [...(conflicts?.restore ?? [])];
+    let base = removeItems(stateToSync, restore);
+    let resolution: Resolution;
+    do {
+      const edits = SharedLib.objectMerge.diff(base, localState);
+      resolution = await SharedLib.conflicts.resolveConflicts(
+        edits,
+        base,
+        ancestor
+      );
+      restore.push(...resolution.restore);
+      base = removeItems(base, resolution.restore);
+    } while (resolution.restore.length > 0);
+    const { patch, rejected } = resolution;
+
+    return {
+      from: localState,
+      state: SharedLib.objectMerge.patch(ancestor, patch, true),
+      conflicts: {
+        rejected,
+        restore: restore.filter((v) => !conflicts?.restore.includes(v)),
+      },
+    };
+  }
+
   _applySyncResult(
     stateToSync: TopLevelClient,
     sent: Operation[],
-    { ancestor, received }: SyncResult
+    { ancestor, received }: SyncResult,
+    { state: newLocalState, conflicts }: MergedEdits
   ): void {
+    this.unconfirmedStates = [];
     if (!ancestor) {
       // What we sent is the new ancestor, and the local state is already correct, including any edits made during the request
       console.log('[SYNC] Sync was successful! No updates from server');
@@ -671,25 +775,7 @@ export class GlobalState {
       return;
     }
 
-    // Gather any changes that were made locally since we made the copy
-    const localChangesDuringRequest = SharedLib.objectMerge.diff(
-      stateToSync,
-      this.getLocalState()
-    );
-
-    console.log('[SYNC] Local changes', localChangesDuringRequest);
-
-    // Apply them to the new local state
-    const newLocalState =
-      localChangesDuringRequest.length > 0
-        ? SharedLib.objectMerge.patch(
-            ancestor,
-            localChangesDuringRequest,
-            true
-          )
-        : ancestor;
-
-    // Set local state to the ancestor state (w/ localChangesDuringRequest applied)
+    // Set local state to the ancestor state (w/ edits during the request applied)
     this.setLocalStateNoSideEffects(newLocalState);
 
     // Now set the ancestor, it's important to do this last as having an updated ancestor but not an updated local state would cause
@@ -750,11 +836,13 @@ export class GlobalState {
 
   resetSyncState(): void {
     this.uploadedSize = 0;
+    this.unconfirmedStates = [];
     this._setSyncState(SYNC_STATUS_ENUM.UNKNOWN, false);
   }
 
   resetState(): void {
     this.uploadedSize = 0;
+    this.unconfirmedStates = [];
     this._setSyncState(SYNC_STATUS_ENUM.UNKNOWN, false);
 
     this.online = true;

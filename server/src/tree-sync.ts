@@ -13,6 +13,7 @@ import HandledError from './handled-error';
 import logger from './logger';
 import PatchManager from './patch-manager';
 
+const { rejectConflicts } = SharedLib.conflicts;
 const { loadParts, partsFromStored, partsToStored } = SharedLib.storedFormat;
 const { CURRENT_VERSION } = SharedLib.schemaMigration;
 const { TLSchemas, validateSchema } = SharedLib.schemaValidation;
@@ -29,6 +30,11 @@ export interface TreeSyncRequest {
   ancestorHash: string | null;
   /** What the client changed since then, made by objectMerge.diff */
   patch?: Operation[];
+  /**
+   * Whether the patch says what it's based on (see conflicts.ts), and the client wants to know what can't be applied because someone
+   * else changed it too. Without this, the patch overwrites everything.
+   */
+  rejectConflicts?: boolean;
   /** Instead of syncing, get (more of) the difference between ancestorHash and this version, from an earlier response */
   page?: { hash: string; after?: string };
 }
@@ -44,6 +50,9 @@ export interface TreeSyncResponse {
   baseHash?: string | null;
   /** If there's more, send this back as `page.after` */
   next?: string | null;
+  /** What wasn't applied, see Resolution in conflicts.ts. Only if the client asked for it. */
+  rejected?: string[];
+  restore?: string[];
 }
 
 /**
@@ -111,12 +120,19 @@ export class TreeSync {
     }
 
     let isOnlyTheirs = false;
+    let conflicts: Pick<TreeSyncResponse, 'rejected' | 'restore'> = {};
     if (patch.length > 0) {
-      const merged = await this.merge(storage, accountId, patch);
+      const merged = await this.merge(
+        storage,
+        accountId,
+        patch,
+        request.rejectConflicts === true
+      );
       hash = merged.hash;
+      conflicts = merged.conflicts;
       isOnlyTheirs = merged.previousHash === ancestorHash;
     }
-    if (hash === ancestorHash) return { hash };
+    if (hash === ancestorHash) return { hash, ...conflicts };
 
     const target = versions[base === versions[0] ? 1 : 0];
     if (hash !== versionHashes[versions.indexOf(target)]) {
@@ -127,11 +143,12 @@ export class TreeSync {
         isOnlyTheirs = false;
       }
     }
-    if (isOnlyTheirs) return { hash: hash! };
+    if (isOnlyTheirs) return { hash: hash!, ...conflicts };
     return {
       hash: hash!,
       ...(await this.getPage(storage, accountId, base ?? null, target)),
       baseHash: base ? ancestorHash : null,
+      ...conflicts,
     };
   }
 
@@ -139,7 +156,8 @@ export class TreeSync {
   private async merge(
     { store, forget }: Storage,
     accountId: string,
-    unsafePatch: Operation[]
+    unsafePatch: Operation[],
+    shouldRejectConflicts: boolean
   ) {
     const key = accountKey(accountId);
     const patch = new PatchManager().securePatch(unsafePatch, accountId);
@@ -158,10 +176,13 @@ export class TreeSync {
         if (isRetry) forget();
         isRetry = true;
         const previousHash = await store.getRootHash(key);
-        const before = await loadParts(patch, read);
+        const before = await loadParts(patch, read, shouldRejectConflicts);
+        const { patch: accepted, ...conflicts } = shouldRejectConflicts
+          ? rejectConflicts(patch, before)
+          : { patch };
         const merged = SharedLib.objectMerge.patch(
           partsFromStored(structuredClone(before)),
-          structuredClone(patch), // Applying a patch can modify it
+          structuredClone(accepted), // Applying a patch can modify it
           true,
           false,
           accountId,
@@ -172,14 +193,16 @@ export class TreeSync {
           before,
           partsToStored(JSON.parse(JSON.stringify(merged)))
         );
-        if (changes.length === 0) return { previousHash, hash: previousHash };
+        if (changes.length === 0) {
+          return { previousHash, hash: previousHash, conflicts };
+        }
         const hash = await store.patch(
           key,
           JSON.stringify(changes) as JSONPatchDocument,
           previousHash
         );
         this.accounts.markChanged(accountId);
-        return { previousHash, hash };
+        return { previousHash, hash, conflicts };
       })
     );
   }

@@ -1,6 +1,9 @@
 import SharedLib, { type TopLevelClient } from 'shared-lib';
 import type { Operation } from 'fast-json-patch';
+import type { Resolution } from 'shared-lib/utils/conflicts';
 import { DownloadEstimator } from './sync-progress';
+
+const { addBases } = SharedLib.conflicts;
 
 /** The server doesn't store this account in a way that allows syncing like this */
 export class TreeSyncUnavailableError extends Error {}
@@ -12,7 +15,11 @@ export interface TreeSyncResult {
   ancestor?: TopLevelClient;
   /** What the server sent. Undefined if that's everything. */
   received?: Operation[];
+  /** What the server didn't accept, because someone else changed it too. See conflicts.ts. */
+  conflicts?: Conflicts;
 }
+
+export type Conflicts = Pick<Resolution, 'rejected' | 'restore'>;
 
 /** See TreeSyncResponse in the server's tree-sync.ts */
 interface Response {
@@ -20,6 +27,8 @@ interface Response {
   patch?: Operation[];
   baseHash?: string | null;
   next?: string | null;
+  rejected?: string[];
+  restore?: string[];
 }
 
 /** A download that didn't finish, e.g. because the connection was lost */
@@ -49,6 +58,7 @@ const request = async (
   body: {
     ancestorHash: string | null | undefined;
     patch?: Operation[];
+    rejectConflicts?: boolean;
     page?: { hash: string; after?: string };
   }
 ): Promise<Response> => {
@@ -123,17 +133,27 @@ const receive = async (
  *
  * @param ancestorHash The ancestor's root hash, or null to get the whole account
  * @param patch What changed since the ancestor, made by objectMerge.diff
+ * @param unconfirmed States that we tried to sync since then without knowing if the server got them. It shouldn't mistake those for
+ *   someone else's changes.
  */
 export const syncTree = async (
   send: Send,
   ancestor: TopLevelClient,
   ancestorHash: string | null,
   patch: Operation[],
-  downloads: DownloadTracker
+  downloads: DownloadTracker,
+  unconfirmed: TopLevelClient[] = []
 ): Promise<TreeSyncResult> => {
-  const response = await request(send, { ancestorHash, patch });
-  if (!response.patch) return { hash: response.hash };
-  return await receive(send, ancestor, response, downloads);
+  const response = await request(send, {
+    ancestorHash,
+    patch: await addBases(patch, [ancestor, ...unconfirmed]),
+    rejectConflicts: true,
+  });
+  const { rejected = [], restore = [] } = response;
+  const conflicts = { rejected, restore };
+  if (!response.patch) return { hash: response.hash, conflicts };
+  const result = await receive(send, ancestor, response, downloads);
+  return { ...result, conflicts };
 };
 
 /** Gets the difference between the ancestor and the version that the last sync ended up with */

@@ -20,7 +20,7 @@ const getKey = (id: string | number) =>
   (typeof id === 'number' ? '#' : '$') + id;
 
 /** The same value always has to be the same text, whatever order its keys were added in. */
-const toSortedJson = (value: Json): string =>
+export const toSortedJson = (value: Json): string =>
   JSON.stringify(value, (_key, v) =>
     isObject(v)
       ? Object.fromEntries(
@@ -28,6 +28,9 @@ const toSortedJson = (value: Json): string =>
         )
       : v
   );
+
+/** The lists where each item is stored as a single value */
+export const SINGLE_VALUE_LISTS = ['plateAppearances'];
 
 /** The list inside each item of a list, if that's stored in its own way too */
 const INNER_LISTS: Record<string, string> = {
@@ -38,7 +41,7 @@ const INNER_LISTS: Record<string, string> = {
 /** Converts one of an account's lists. `name` is e.g. "teams" or "games". */
 export const listToStored = (name: string, items: Json[]): Json => {
   if (items.length === 0) return [];
-  if (name === 'plateAppearances') {
+  if (SINGLE_VALUE_LISTS.includes(name)) {
     const result: Json = { '&order': {} };
     items.forEach((item, i) => {
       result[getKey(item.id)] = toSortedJson(item);
@@ -61,7 +64,7 @@ export const listToStored = (name: string, items: Json[]): Json => {
 
 const listFromStored = (name: string, stored: Json): Json[] => {
   if (Array.isArray(stored)) return [];
-  if (name === 'plateAppearances') {
+  if (SINGLE_VALUE_LISTS.includes(name)) {
     const order = stored['&order'] ?? {};
     return Object.keys(stored)
       .filter((key) => key !== '&order')
@@ -116,8 +119,10 @@ interface TouchedList {
   items: Map<string, TouchedItem>;
 }
 
-const escape = (key: string) => key.replace(/~/g, '~0').replace(/\//g, '~1');
-const unescape = (key: string) => key.replace(/~1/g, '/').replace(/~0/g, '~');
+export const escape = (key: string) =>
+  key.replace(/~/g, '~0').replace(/\//g, '~1');
+export const unescape = (key: string) =>
+  key.replace(/~1/g, '/').replace(/~0/g, '~');
 
 const newItem = (): TouchedItem => ({
   whole: false,
@@ -130,7 +135,7 @@ const getOrAdd = <K, V>(map: Map<K, V>, key: K, create: () => V): V => {
   return map.get(key)!;
 };
 
-const getTouched = (patch: Operation[]): TouchedItem => {
+const getTouched = (patch: Operation[], withRemoved = false): TouchedItem => {
   const account = newItem();
   for (const { op, path } of patch) {
     // e.g. /_teams/$abc/_games/$def/_opponent
@@ -157,8 +162,8 @@ const getTouched = (patch: Operation[]): TouchedItem => {
       item = getOrAdd(list.items, key, newItem);
       listName = name;
       if (i + 2 >= segments.length) {
-        // The item itself. It doesn't matter what's in it if it's removed.
-        if (op !== 'remove') item.whole = true;
+        // The item itself. Usually it doesn't matter what's in it if it's removed.
+        if (op !== 'remove' || withRemoved) item.whole = true;
         break;
       }
     }
@@ -175,10 +180,13 @@ export type ReadStored = (pointer: string) => Promise<Json>;
  * The lists that those are in are complete, except that the items that weren't touched are empty objects. So changes to the order, or
  * to things that don't exist (anymore), have the same effect that they'd have on the whole account. (Their keys always start with "$",
  * because the order doesn't say what kind of id it is.)
+ *
+ * @param withRemoved Also load what's in the items that the patch removes
  */
 export const loadParts = async (
   patch: Operation[],
-  read: ReadStored
+  read: ReadStored,
+  withRemoved = false
 ): Promise<Json> => {
   const loadItem = async (
     item: TouchedItem,
@@ -222,7 +230,7 @@ export const loadParts = async (
     return result;
   };
 
-  return await loadItem(getTouched(patch), '');
+  return await loadItem(getTouched(patch, withRemoved), '');
 };
 
 export const partsToStored = (parts: Json): Json =>
@@ -249,7 +257,7 @@ export const partsFromStored = (stored: Json): Json =>
   );
 
 /** For reading parts of an account in memory as if it was stored */
-const createReader = (account: Json): ReadStored => {
+export const createReader = (account: Json): ReadStored => {
   const indexes = new Map<Json[], Map<string, Json>>();
   return async (pointer) => {
     const segments = pointer.split('/').slice(1).map(unescape);
