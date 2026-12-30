@@ -189,7 +189,7 @@ export class SoftballServer {
             "'self'",
             "'unsafe-eval'", // The app doesn't start without this, ajv uses it to validate our schemas
             ...RECAPTCHA,
-            'https://endlesswips.com/m.js', // Our own analytics, see https://github.com/thbrown/endlesswips-analytics
+            'https://thbrown.github.io/endlesswips-analytics/m.js', // Our own analytics, see https://github.com/thbrown/endlesswips-analytics
           ],
           connectSrc: [
             "'self'",
